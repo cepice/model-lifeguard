@@ -1,5 +1,10 @@
 # Roadmap
 
+## Status
+
+- **0.5** — opt-in privacy-safe feed publisher: done
+- **0.6** — community aggregator and query API: done
+
 ## 0.6 — community intelligence
 
 - **Aggregator service** for `model-lifeguard.feed/v1`: accept opt-in payloads,

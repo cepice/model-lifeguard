@@ -389,6 +389,27 @@ The repository includes an optional `feed.yml` workflow. It runs only when the
 repository variable `LIFEGUARD_FEED_ENABLED` is `true`; the destination is read
 from the `LIFEGUARD_FEED_URL` secret. No secret means no feed job.
 
+## Community aggregator
+
+A dependency-free server for collected feeds is included under `server/`.
+
+```bash
+npm run serve
+# HOST=127.0.0.1 PORT=8787 by default
+```
+
+Endpoints:
+
+- `POST /v1/feeds` — validate, sanitize and merge a feed
+- `GET /v1/models?provider=opencode&ok=false` — query community observations
+- `GET /v1/stats` — accepted/rejected and alive/dead totals
+- `GET /health` — liveness
+
+Set `LIFEGUARD_AGGREGATOR_TOKEN` to require a bearer token and
+`LIFEGUARD_AGGREGATOR_FILE` for a persistent JSON store. Request bodies are
+limited to 256 KiB, feeds to 1,000 models, and the server applies a per-IP rate
+limit. See `server/README.md` for deployment details.
+
 ## GitHub Action
 
 The repository includes a composite action at `action.yml`:

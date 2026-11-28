@@ -15,7 +15,9 @@ import { compareSnapshots, makeSnapshot } from "../src/drift.mjs"
 import { shadow } from "../src/shadow.mjs"
 import { handleRequest, TOOLS, RESOURCES, PROMPTS } from "../src/mcp.mjs"
 import { formatDriftNotification, formatHealthNotification, sendNtfy, sendWebhook, sendNotification, sendDesktop } from "../src/notify.mjs"
-import { buildFeed, defaultFeedConfig, feedSummary, loadFeedConfig, publishFeed, reasonCategory, saveFeedConfig } from "../src/feed.mjs"
+import { buildFeed, defaultFeedConfig, feedSummary, loadFeedConfig, mergeFeed, publishFeed, reasonCategory, sanitizeFeedPayload, saveFeedConfig } from "../src/feed.mjs"
+import { createAggregator } from "../server/aggregator.mjs"
+import { createServer } from "node:http"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -648,4 +650,105 @@ test("feed summary counts public model entries", () => {
     alive: 2,
     dead: 1,
   })
+})
+
+test("incoming feeds are sanitized again instead of trusted", () => {
+  const payload = sanitizeFeedPayload({
+    schema: "model-lifeguard.feed/v1",
+    generatedAt: "2026-11-28T16:00:00.000Z",
+    models: [{
+      providerID: "acme",
+      modelID: "one",
+      harness: "opencode",
+      region: "EU",
+      ok: false,
+      reason: "server",
+      checkedAt: "2026-11-28T15:59:59.000Z",
+      samples: 4,
+      successRate: 0.5,
+      latencyBucket: "1-3s",
+      capabilities: { text: true, secret: "remove-me" },
+      apiKey: "remove-me",
+      prompt: "remove-me",
+    }],
+  })
+  const text = JSON.stringify(payload)
+  assert.equal(payload.models[0].region, "eu")
+  assert.equal(payload.models[0].reason, "server")
+  assert.equal(payload.models[0].checkedAt, "2026-11-28T15:00:00.000Z")
+  assert.deepEqual(payload.models[0].capabilities, { text: true })
+  assert.ok(!text.includes("remove-me"))
+})
+
+test("invalid feed schemas and values are rejected", () => {
+  assert.throws(() => sanitizeFeedPayload({ schema: "wrong", models: [] }), /schema/)
+  assert.throws(() => sanitizeFeedPayload({ schema: "model-lifeguard.feed/v1", generatedAt: "bad", models: [] }), /generatedAt/)
+  assert.throws(() => sanitizeFeedPayload({
+    schema: "model-lifeguard.feed/v1",
+    generatedAt: "2026-11-28T16:00:00.000Z",
+    models: [{ providerID: "acme", modelID: "one", ok: "yes", checkedAt: "2026-11-28T16:00:00.000Z", samples: 1, successRate: 1 }],
+  }), /ok/)
+})
+
+test("mergeFeed keeps the newest report and counts repeats", () => {
+  const first = sanitizeFeedPayload({
+    schema: "model-lifeguard.feed/v1",
+    generatedAt: "2026-11-28T15:00:00.000Z",
+    models: [{ providerID: "acme", modelID: "one", ok: true, checkedAt: "2026-11-28T15:00:00.000Z", samples: 1, successRate: 1 }],
+  })
+  const second = sanitizeFeedPayload({
+    schema: "model-lifeguard.feed/v1",
+    generatedAt: "2026-11-28T16:00:00.000Z",
+    models: [{ providerID: "acme", modelID: "one", ok: false, reason: "quota", checkedAt: "2026-11-28T16:00:00.000Z", samples: 2, successRate: 0 }],
+  })
+  const merged = mergeFeed({ models: [] }, first, "2026-11-28T15:30:00.000Z")
+  const updated = mergeFeed(merged, second, "2026-11-28T16:30:00.000Z")
+  assert.equal(updated.models.length, 1)
+  assert.equal(updated.models[0].ok, false)
+  assert.equal(updated.models[0].reports, 2)
+})
+
+test("aggregator accepts a feed and serves filtered queries", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-aggregator-"))
+  const file = join(dir, "store.json")
+  const aggregator = createAggregator({ file, token: undefined, rateLimit: 0 })
+  const server = createServer(aggregator.handler)
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const feed = sanitizeFeedPayload({
+      schema: "model-lifeguard.feed/v1",
+      generatedAt: "2026-11-28T16:00:00.000Z",
+      models: [
+        { providerID: "acme", modelID: "one", harness: "opencode", region: "eu", ok: true, checkedAt: "2026-11-28T16:00:00.000Z", samples: 3, successRate: 1 },
+        { providerID: "acme", modelID: "two", harness: "opencode", region: "us", ok: false, reason: "quota", checkedAt: "2026-11-28T16:00:00.000Z", samples: 1, successRate: 0 },
+      ],
+    })
+    const post = await fetch(`${base}/v1/feeds`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(feed) })
+    assert.equal(post.status, 202)
+    const query = await fetch(`${base}/v1/models?provider=acme&region=eu&ok=true`)
+    const body = await query.json()
+    assert.equal(query.status, 200)
+    assert.equal(body.models.length, 1)
+    assert.equal(body.models[0].modelID, "one")
+    const stats = await (await fetch(`${base}/v1/stats`)).json()
+    assert.equal(stats.accepted, 1)
+    assert.equal(stats.models, 2)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("aggregator rejects unauthenticated posts when a token is configured", async () => {
+  const aggregator = createAggregator({ token: "secret", rateLimit: 0 })
+  const server = createServer(aggregator.handler)
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const response = await fetch(`${base}/v1/feeds`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+    assert.equal(response.status, 401)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
 })

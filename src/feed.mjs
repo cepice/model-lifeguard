@@ -27,6 +27,7 @@ export function defaultFeedConfig() {
     includeLatency: true,
     includeCapabilities: false,
     maxAgeHours: 48,
+    region: null,
   }
 }
 
@@ -41,7 +42,13 @@ export function loadFeedConfig(path = feedConfigPath()) {
 }
 
 export function saveFeedConfig(config, path = feedConfigPath()) {
-  const next = { ...defaultFeedConfig(), ...config, version: FEED_VERSION, enabled: config.enabled === true }
+  const next = {
+    ...defaultFeedConfig(),
+    ...config,
+    version: FEED_VERSION,
+    enabled: config.enabled === true,
+    region: safeRegion(config.region),
+  }
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, JSON.stringify(next, null, 2))
   return next
@@ -67,6 +74,8 @@ function latencyBucket(milliseconds) {
 
 export function reasonCategory(reason) {
   const value = String(reason ?? "").toLowerCase()
+  const known = new Set(["rate_limit", "quota", "auth", "gone", "server", "timeout", "error"])
+  if (known.has(value)) return value
   if (value.includes("429") || value.includes("rate")) return "rate_limit"
   if (value.includes("402") || value.includes("quota") || value.includes("credit") || value.includes("balance")) return "quota"
   if (value.includes("401") || value.includes("403") || value.includes("auth") || value.includes("forbidden")) return "auth"
@@ -89,6 +98,12 @@ function safeCapabilities(value) {
     if (typeof value[key] === "boolean") out[key] = value[key]
   }
   return Object.keys(out).length ? out : undefined
+}
+
+function safeRegion(value) {
+  if (typeof value !== "string") return null
+  const region = value.trim().toLowerCase()
+  return /^[a-z]{2}$/.test(region) ? region : null
 }
 
 /**
@@ -124,6 +139,7 @@ export function buildFeed(health, config = loadFeedConfig(), now = new Date().to
       providerID,
       modelID,
       harness: safeIdentifier(health?.harness) ?? null,
+      region: safeRegion(config.region),
       ok: entry.ok,
       reason: reasonCategory(entry.reason),
       checkedAt: roundHour(entry.checkedAt),
@@ -143,6 +159,73 @@ export function writeFeed(payload, path) {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, JSON.stringify(payload, null, 2))
   return path
+}
+
+const LATENCY_BUCKETS = new Set(["lt-1s", "1-3s", "3-10s", "gte-10s"])
+
+/**
+ * Validate and sanitise an incoming community feed. The server must never trust
+ * a publisher to have used buildFeed itself.
+ */
+export function sanitizeFeedPayload(input, { maxModels = 1_000 } = {}) {
+  if (!input || input.schema !== SCHEMA) throw new Error("unsupported feed schema")
+  if (!Array.isArray(input.models)) throw new Error("feed.models must be an array")
+  if (input.models.length > maxModels) throw new Error(`feed has more than ${maxModels} models`)
+  const generatedAt = Date.parse(input.generatedAt ?? "")
+  if (!Number.isFinite(generatedAt)) throw new Error("feed.generatedAt is invalid")
+
+  const models = []
+  for (const raw of input.models) {
+    const providerID = safeIdentifier(raw?.providerID)
+    const modelID = safeIdentifier(raw?.modelID)
+    if (!providerID || !modelID) throw new Error("invalid providerID or modelID")
+    if (typeof raw.ok !== "boolean") throw new Error("model.ok must be boolean")
+    const checkedAt = roundHour(raw.checkedAt)
+    if (!checkedAt) throw new Error("model.checkedAt is invalid")
+    const samples = Number(raw.samples)
+    if (!Number.isInteger(samples) || samples < 1 || samples > 1_000_000) throw new Error("model.samples is invalid")
+    const successRate = Number(raw.successRate)
+    if (!Number.isFinite(successRate) || successRate < 0 || successRate > 1) throw new Error("model.successRate is invalid")
+
+    models.push({
+      providerID,
+      modelID,
+      harness: safeIdentifier(raw.harness),
+      region: safeRegion(raw.region),
+      ok: raw.ok,
+      reason: reasonCategory(raw.reason),
+      checkedAt,
+      samples,
+      successRate: Number(successRate.toFixed(3)),
+      ...(raw.quotaBlocked === true ? { quotaBlocked: true } : {}),
+      ...(LATENCY_BUCKETS.has(raw.latencyBucket) ? { latencyBucket: raw.latencyBucket } : {}),
+      ...(raw.capabilities ? { capabilities: safeCapabilities(raw.capabilities) ?? null } : {}),
+    })
+  }
+
+  return { schema: SCHEMA, generatedAt: new Date(generatedAt).toISOString(), models }
+}
+
+export function mergeFeed(store, incoming, now = new Date().toISOString()) {
+  const models = new Map((store?.models ?? []).map((model) => [feedKey(model), { ...model }]))
+  for (const model of incoming.models) {
+    const key = feedKey(model)
+    const previous = models.get(key)
+    if (!previous || Date.parse(model.checkedAt) >= Date.parse(previous.checkedAt)) {
+      models.set(key, { ...model, reports: (previous?.reports ?? 0) + 1 })
+    }
+  }
+  return {
+    schema: SCHEMA,
+    generatedAt: now,
+    models: [...models.values()].sort((a, b) =>
+      a.providerID.localeCompare(b.providerID) || a.modelID.localeCompare(b.modelID) || String(a.region).localeCompare(String(b.region)),
+    ),
+  }
+}
+
+function feedKey(model) {
+  return `${model.providerID}/${model.modelID}|${model.harness ?? ""}|${model.region ?? ""}`
 }
 
 export async function publishFeed(payload, { url, token, fetchImpl = fetch } = {}) {

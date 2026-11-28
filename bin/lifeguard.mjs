@@ -67,6 +67,7 @@ Options:
   --preview        feed: build and show the sanitized payload
   --publish        feed: publish the sanitized payload (requires --enable first)
   --output path    feed: write the payload to a file instead of POSTing
+  --region eu      feed: optional coarse region label (never inferred)
   --json           machine-readable output
   --concurrency n  models tested at once (default 4)
 `
@@ -566,6 +567,7 @@ async function commandNotify(args) {
 
 async function commandFeed(args) {
   let config = loadFeedConfig()
+  if (typeof args.region === "string") config = saveFeedConfig({ ...config, region: args.region })
   if (args.enable === true) config = saveFeedConfig({ ...config, enabled: true })
   if (args.disable === true) config = saveFeedConfig({ ...config, enabled: false })
 
