@@ -1,6 +1,6 @@
 ---
 name: model-lifeguard
-description: Check which LLM models are alive, free and cheapest, and keep an agent running when a model dies. Use when a model hits a rate limit, quota or credit error; when a fallback chain needs refreshing; when asked which models are free or cheapest right now; or when setting up a recurring check that free promo models are still active.
+description: Check which LLM models are alive, capable, reliable and cheapest; lint a fallback chain; explain why a session switched models. Use when a model hits a rate limit, quota or credit error; when a fallback chain needs refreshing or debugging; when asked which models are free or cheapest right now; or when setting up a recurring check that free promo models are still active.
 ---
 
 # model-lifeguard
@@ -25,7 +25,10 @@ lifeguard probe                 # test free models, write the health file
 lifeguard probe --paid          # include paid models
 lifeguard probe --harness codex # test through a specific harness
 lifeguard discover              # what is newer or cheaper than the chain
-lifeguard status                # what was dead last time
+lifeguard status                # latest verdicts plus a reliability ranking
+lifeguard doctor                # lint the chain and suggest concrete fixes
+lifeguard canary --model a/b    # test text, JSON and optionally tool calls
+lifeguard explain               # why did this session switch models?
 lifeguard harnesses             # which harnesses are installed
 ```
 
@@ -55,6 +58,37 @@ if (dead.has(candidate)) continue
 
 Skipping a dead model before sending a request is the whole value: it costs
 nothing, whereas discovering it dead costs a round trip every turn.
+
+## Reliability
+
+Each definite probe is kept as an observation with latency and reason. `status`
+turns the last seven days into a score, success rate, p50/p95 latency and a
+status of `healthy`, `limited`, `degraded`, `dead` or `unknown`.
+
+Use the score to order a chain, not to override the user. A user-chosen model must
+remain the user's choice.
+
+## Doctor
+
+`doctor` checks a chain for providers without credentials, duplicates, missing
+tool support, dead models, context windows that are too small, and paid models
+placed beyond the harness's retry budget. It exits non-zero on errors, so it is
+safe in CI.
+
+```bash
+lifeguard doctor
+lifeguard doctor --max-attempts 10 --min-context 200000 --json
+```
+
+## Canary and explain
+
+`canary --suite basic` checks a deterministic text marker and strict JSON.
+`--suite agent` adds a real tool call; `SKIP` there means the harness needed
+interactive permission, not that the model is broken.
+
+`explain` uses an OpenCode session transcript to list switches, the provider
+error that caused them, the final outcome and the cost. It needs no extra
+logging.
 
 ## The probe lock
 
@@ -95,7 +129,8 @@ Free tiers change weekly, prices monthly:
 
 ## Limits to state plainly
 
-- It measures **liveness**, not quality. A model that answers badly is alive.
+- It measures **liveness and basic capability**, not quality. A model that passes
+  a canary can still write bad code. Canaries are cheap checks, not benchmarks.
 - Probing many models at once trips free-tier limits and produces false deaths.
   Keep concurrency at 2–4.
 - Prices come from models.dev and can lag the provider's own page.

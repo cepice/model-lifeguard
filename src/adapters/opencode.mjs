@@ -50,7 +50,19 @@ export function create() {
       return providers.map((provider) => provider.id)
     },
 
-    async test(model, { timeoutMs = 45_000 } = {}) {
+    /** Raw session transcript, used by `lifeguard explain`. */
+    async getSession(sessionID) {
+      const result = api(cli, "get", `/api/session/${encodeURIComponent(sessionID)}`)
+      if (!result?.data) throw new Error(`session ${sessionID} not found`)
+      const context = api(cli, "get", `/api/session/${encodeURIComponent(sessionID)}/context`)
+      return {
+        session: result.data,
+        messages: Array.isArray(context?.data) ? context.data : [],
+      }
+    },
+
+    async test(model, { timeoutMs = 45_000, prompt = PROMPT } = {}) {
+      const startedAt = Date.now()
       const created = api(cli, "post", "/api/session", {
         title: `lifeguard probe ${model.key}`,
         model: { providerID: model.providerID, id: model.id },
@@ -59,7 +71,7 @@ export function create() {
       if (!sessionID) return { ok: undefined, reason: "session-create-failed" }
 
       try {
-        api(cli, "post", `/api/session/${sessionID}/prompt`, { text: PROMPT })
+        api(cli, "post", `/api/session/${sessionID}/prompt`, { text: prompt })
         const deadline = Date.now() + timeoutMs
         let messages = []
         while (Date.now() < deadline) {
@@ -82,17 +94,22 @@ export function create() {
 
         if (error) {
           const verdict = classifyText(error.message ?? "", error.status)
-          return { ...verdict, detail: verdict.detail ?? String(error.message ?? "").slice(0, 200) }
+          return {
+            ...verdict,
+            latencyMs: Date.now() - startedAt,
+            detail: verdict.detail ?? String(error.message ?? "").slice(0, 200),
+          }
         }
         if (assistant && !switched) {
           const text = assistant.content
             .filter((part) => part?.type === "text")
             .map((part) => part.text)
             .join(" ")
-          if (looksAnswered(text)) return { ok: true }
+          const toolCalls = assistant.content.filter((part) => part?.type === "tool").length
+          if (looksAnswered(text)) return { ok: true, latencyMs: Date.now() - startedAt, text, toolCalls }
         }
         // Something answered, but not the model under test.
-        return { ok: undefined, reason: switched ? "switched-away" : "no-answer" }
+        return { ok: undefined, latencyMs: Date.now() - startedAt, reason: switched ? "switched-away" : "no-answer" }
       } finally {
         api(cli, "delete", `/api/session/${sessionID}`)
       }

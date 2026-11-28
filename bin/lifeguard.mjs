@@ -9,15 +9,22 @@ import { defaultPath, load, record, save, stale, summary } from "../src/health.m
 import { detect, get, known } from "../src/adapters/index.mjs"
 import { acquire, clearIfAbandoned, release } from "../src/lock.mjs"
 import { probe, tally } from "../src/probe.mjs"
+import { runCanaries, suiteNames, SUITES } from "../src/canary.mjs"
+import { doctor, formatIssue } from "../src/doctor.mjs"
+import { explain, formatExplain } from "../src/explain.mjs"
+import { reliabilityReport } from "../src/reliability.mjs"
 
 const USAGE = `model-lifeguard — know what is alive, free and cheapest
 
 Usage:
-  lifeguard probe    [--harness <id>] [--all] [--paid] [--json] [--concurrency n]
-  lifeguard discover [--chain <a/b,c/d>] [--json] [--days n]
-  lifeguard status   [--harness <id>] [--json]
+  lifeguard probe     [--harness <id>] [--all] [--paid] [--json] [--concurrency n]
+  lifeguard discover  [--chain <a/b,c/d>] [--json] [--days n]
+  lifeguard status    [--harness <id>] [--json]
+  lifeguard doctor    [--harness <id>] [--max-attempts n] [--min-context n] [--json]
+  lifeguard canary    [--harness <id>] --model <a/b> [--suite basic|agent] [--json]
+  lifeguard explain   [session-id] [--harness opencode] [--json]
   lifeguard harnesses
-  lifeguard chain    [--harness <id>]
+  lifeguard chain     [--harness <id>]
 
 Options:
   --harness <id>   which harness to test through (default: first detected)
@@ -27,6 +34,11 @@ Options:
   --days n         how recent counts as "new" for discover (default 90)
   --providers a,b  limit discover to these providers (default: those in the chain)
   --limit n        probe only the first n models
+  --model a/b      model to canary-test; comma separated for several
+  --suite basic    canary suite: basic (text, json) or agent (+ tool call)
+  --session id     session to explain (default: OPENCODE_SESSION_ID)
+  --max-attempts n retry budget used by doctor (default 10)
+  --min-context n  minimum context tokens checked by doctor
   --json           machine-readable output
   --concurrency n  models tested at once (default 4)
 `
@@ -141,7 +153,8 @@ async function runProbe({ adapter, path, health, args }) {
     concurrency: Number.isFinite(concurrency) && concurrency > 0 ? concurrency : 4,
     onResult: (key, result) => {
       const mark = result.ok === true ? "OK  " : result.ok === false ? "DEAD" : "SKIP"
-      console.log(`${mark} ${key}${result.ok === true ? "" : ` (${result.reason})`}`)
+      const latency = Number.isFinite(result.latencyMs) ? ` ${Math.round(result.latencyMs)}ms` : ""
+      console.log(`${mark} ${key}${latency}${result.ok === true ? "" : ` (${result.reason})`}`)
       record(health, key, result)
     },
   })
@@ -219,9 +232,10 @@ async function commandStatus(args) {
   const path = defaultPath(adapter?.id)
   const health = load(path)
   const report = summary(health)
+  const reliability = reliabilityReport(health, { minSamples: 1 })
 
   if (args.json) {
-    console.log(JSON.stringify({ path, stale: stale(health), ...report }, null, 2))
+    console.log(JSON.stringify({ path, stale: stale(health), ...report, reliability }, null, 2))
     return
   }
 
@@ -231,6 +245,14 @@ async function commandStatus(args) {
   if (report.dead.length) {
     console.log("\ndead (skipped until they come back):")
     for (const entry of report.dead) console.log(`  ${entry.key}  ${entry.reason ?? ""}`)
+  }
+  if (reliability.length) {
+    console.log("\nreliability (best first, last 7 days):")
+    for (const entry of reliability.slice(0, 15)) {
+      const score = entry.score === null ? "  ?" : String(entry.score).padStart(3)
+      const latency = entry.p95Ms === null ? "" : `  p95 ${Math.round(entry.p95Ms)}ms`
+      console.log(`  ${score}  ${entry.status.padEnd(9)} ${entry.key}  ${entry.samples} sample(s)${latency}`)
+    }
   }
 }
 
@@ -258,6 +280,119 @@ async function commandChain(args) {
   })
 }
 
+async function commandDoctor(args) {
+  const chain = resolveChain(args)
+  const adapter = args.harness ? get(args.harness) : detect()[0]
+  const models = flatten(await catalog())
+  const health = load(defaultPath(adapter?.id))
+  const detectedProviders = adapter?.listProviders ? await adapter.listProviders() : undefined
+  // An empty result usually means the provider API was briefly unavailable.
+  // Treating that as "no provider is reachable" would produce dozens of lies.
+  const configuredProviders = detectedProviders?.length ? detectedProviders : undefined
+
+  const maxAttempts = Number(args["max-attempts"] ?? 10)
+  const minContext = Number(args["min-context"] ?? 0)
+  const report = doctor({
+    chain,
+    models,
+    health,
+    configuredProviders,
+    maxAttempts: Number.isFinite(maxAttempts) && maxAttempts > 0 ? maxAttempts : 10,
+    minContext: Number.isFinite(minContext) && minContext >= 0 ? minContext : 0,
+  })
+
+  if (args.json) {
+    console.log(JSON.stringify(report, null, 2))
+  } else {
+    console.log(
+      `doctor: ${chain.length} entries, ${report.counts.error} error(s), ${report.counts.warn} warning(s), ${report.counts.info} info`,
+    )
+    for (const issue of report.issues) console.log(`\n${formatIssue(issue)}`)
+  }
+  if (!report.ok) process.exitCode = 1
+}
+
+async function commandCanary(args) {
+  const adapter = pickAdapter(args)
+  const suite = typeof args.suite === "string" ? args.suite : "basic"
+  if (!SUITES[suite]) {
+    fail(`unknown suite "${suite}". Known: ${suiteNames().join(", ")}`)
+  }
+
+  const requested = typeof args.model === "string"
+    ? args.model.split(",").map((entry) => entry.trim()).filter(Boolean)
+    : []
+  const keys = requested.length ? requested : resolveChain(args).slice(0, 1)
+  if (!keys.length) fail("no model to test. Use --model provider/model")
+
+  const models = flatten(await catalog())
+  const byKey = new Map(models.map((model) => [model.key, model]))
+  const path = defaultPath(adapter.id)
+  const health = load(path)
+
+  const useLock = args["no-lock"] !== true
+  if (useLock) {
+    clearIfAbandoned()
+    acquire()
+  }
+
+  try {
+    for (const key of keys) {
+      const slash = key.indexOf("/")
+      const model = byKey.get(key) ?? {
+        providerID: key.slice(0, slash),
+        id: key.slice(slash + 1),
+        key,
+      }
+      console.log(`canary ${key} (${suite}) through ${adapter.id}`)
+      const report = await runCanaries({
+        adapter,
+        model,
+        suite,
+        timeoutMs: Number(args.timeout ?? 90_000),
+      })
+
+      for (const test of report.tests) {
+        const mark = test.ok === true ? "PASS" : test.ok === false ? "FAIL" : "SKIP"
+        const latency = Number.isFinite(test.latencyMs) ? ` ${Math.round(test.latencyMs)}ms` : ""
+        console.log(`  ${mark} ${test.id}${latency}${test.reason ? ` (${test.reason})` : ""}`)
+      }
+
+      if (report.reason !== "inconclusive") {
+        const liveness = report.ok || /^capability-failed:/.test(report.reason ?? "")
+        record(health, key, {
+          ok: liveness,
+          reason: liveness ? report.reason : report.reason,
+          detail: report.detail ?? null,
+          latencyMs: report.latencyMs,
+          capabilities: report.capabilities,
+        })
+      }
+      if (args.json) console.log(JSON.stringify(report, null, 2))
+    }
+    save(path, health)
+  } finally {
+    if (useLock) release()
+  }
+}
+
+async function commandExplain(args) {
+  const adapter = args.harness ? get(args.harness) : detect()[0]
+  if (!adapter?.getSession) {
+    fail("explain currently requires OpenCode; use --harness opencode")
+  }
+  const sessionID =
+    (typeof args.session === "string" ? args.session : undefined) ??
+    args._[1] ??
+    process.env.OPENCODE_SESSION_ID
+  if (!sessionID) fail("no session given. Use: lifeguard explain <session-id>")
+
+  const raw = await adapter.getSession(sessionID)
+  const report = explain(raw)
+  if (args.json) console.log(JSON.stringify(report, null, 2))
+  else console.log(formatExplain(report))
+}
+
 const args = parseArgs(process.argv.slice(2))
 const command = args._[0] ?? "status"
 
@@ -270,6 +405,12 @@ try {
     await commandDiscover(args)
   } else if (command === "status") {
     await commandStatus(args)
+  } else if (command === "doctor") {
+    await commandDoctor(args)
+  } else if (command === "canary") {
+    await commandCanary(args)
+  } else if (command === "explain") {
+    await commandExplain(args)
   } else if (command === "harnesses") {
     commandHarnesses()
   } else if (command === "chain") {

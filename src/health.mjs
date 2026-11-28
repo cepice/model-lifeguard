@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { homedir } from "node:os"
+import { appendObservation } from "./reliability.mjs"
 
 export function defaultPath(harness) {
   const base = process.env.LIFEGUARD_HOME ?? join(homedir(), ".model-lifeguard")
@@ -14,7 +15,7 @@ export function defaultPath(harness) {
 }
 
 export function emptyHealth(harness) {
-  return { version: 1, harness: harness ?? null, checkedAt: null, models: {} }
+  return { version: 2, harness: harness ?? null, checkedAt: null, models: {} }
 }
 
 export function load(path) {
@@ -43,11 +44,17 @@ export function save(path, health) {
  */
 export function record(health, key, result) {
   if (result.ok === undefined) return health
+  const previous = health.models[key] ?? {}
+  const at = new Date().toISOString()
+  const observed = appendObservation(previous, result, at)
   health.models[key] = {
+    ...observed,
     ok: result.ok,
     reason: result.reason ?? null,
     detail: result.detail ?? null,
-    checkedAt: new Date().toISOString(),
+    checkedAt: at,
+    ...(Number.isFinite(result.latencyMs) ? { latencyMs: Math.max(0, Math.round(result.latencyMs)) } : {}),
+    ...(result.capabilities ? { capabilities: { ...result.capabilities, checkedAt: at } } : {}),
   }
   return health
 }

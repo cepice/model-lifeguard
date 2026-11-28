@@ -1,0 +1,130 @@
+// Chain linting.
+//
+// A fallback chain can be syntactically valid and still never reach the paid
+// models, keep a dead provider first, or ask a model without tool support to do
+// agent work. These are easy to detect before they cost real requests.
+
+import { formatCost, looksFree } from "./catalog.mjs"
+import { isDead, stale } from "./health.mjs"
+
+/**
+ * @param chain               ["provider/model", ...]
+ * @param models              flattened catalog entries
+ * @param health              health file
+ * @param configuredProviders provider IDs the harness can reach, or undefined
+ * @param maxAttempts         OpenCode's retry allowance per step, default 10
+ */
+export function doctor({
+  chain = [],
+  models = [],
+  health,
+  configuredProviders,
+  maxAttempts = 10,
+  freeFirst = true,
+  minContext = 0,
+}) {
+  const issues = []
+  const add = (severity, code, message, fix, model) => {
+    issues.push({ severity, code, message, fix: fix ?? null, model: model ?? null })
+  }
+
+  if (!chain.length) {
+    add("error", "chain-empty", "No fallback chain is configured.")
+    return { ok: false, issues, counts: { error: 1, warn: 0, info: 0 } }
+  }
+
+  const byKey = new Map(models.map((model) => [model.key, model]))
+  const providerSet = configuredProviders ? new Set(configuredProviders) : undefined
+  const seen = new Set()
+  const firstFree = chain.findIndex((key) => {
+    const model = byKey.get(key)
+    return model ? looksFree(model) : /(^|\/)[^/]*(-free|:free)$/i.test(key)
+  })
+
+  chain.forEach((key, index) => {
+    const position = index + 1
+    if (!key || !key.includes("/")) {
+      add("error", "invalid-model", `Entry ${position} is not a provider/model reference: ${key}`, "Use provider/model.", key)
+      return
+    }
+    if (seen.has(key)) {
+      add("error", "duplicate", `Entry ${position} is duplicated: ${key}`, "Remove the duplicate.", key)
+      return
+    }
+    seen.add(key)
+
+    const providerID = key.split("/")[0]
+    const model = byKey.get(key)
+
+    if (providerSet && !providerSet.has(providerID)) {
+      add(
+        "error",
+        "provider-unavailable",
+        `Entry ${position} uses provider "${providerID}", which this harness cannot reach.`,
+        `Add credentials for ${providerID} or remove it from the chain.`,
+        key,
+      )
+    }
+
+    if (!model) {
+      add("warn", "unknown-model", `Entry ${position} is not in the models.dev catalog: ${key}`, "Check the ID if it should be a public model.", key)
+    } else {
+      if (!model.tools) {
+        add("error", "no-tools", `Entry ${position} does not support tool calls: ${key}`, "Use a tool-capable model or remove it.", key)
+      }
+      if (minContext > 0 && model.context && model.context < minContext) {
+        add(
+          "warn",
+          "small-context",
+          `Entry ${position} has ${model.context.toLocaleString()} tokens of context, below ${minContext.toLocaleString()}.`,
+          "Move it later in the chain or raise the limit.",
+          key,
+        )
+      }
+      if (freeFirst && firstFree >= 0 && index < firstFree && !looksFree(model)) {
+        add("warn", "paid-before-free", `Entry ${position} is paid but appears before a free model.`, "Move paid models below free ones.", key)
+      }
+      if (position > maxAttempts && !looksFree(model)) {
+        add(
+          "error",
+          "unreachable-paid",
+          `Entry ${position} is paid but OpenCode allows only ${maxAttempts} attempts per step.`,
+          `Move ${key} to position ${maxAttempts} or earlier.`,
+          key,
+        )
+      }
+    }
+
+    if (isDead(health, key)) {
+      const reason = health.models[key]?.reason ?? "failed"
+      add("warn", "dead-model", `Entry ${position} was dead at the last probe: ${key} (${reason})`, "Skipped automatically until it recovers.", key)
+    }
+  })
+
+  if (chain.length > maxAttempts) {
+    add(
+      "warn",
+      "chain-too-long",
+      `The chain has ${chain.length} entries but only ${maxAttempts} attempts are allowed per step.`,
+      "Keep the working free models and the first paid fallback near the top.",
+    )
+  }
+  if (!health || stale(health)) {
+    add("info", "health-stale", "No recent probe data is available.", "Run: lifeguard probe")
+  }
+
+  const counts = {
+    error: issues.filter((issue) => issue.severity === "error").length,
+    warn: issues.filter((issue) => issue.severity === "warn").length,
+    info: issues.filter((issue) => issue.severity === "info").length,
+  }
+  return { ok: counts.error === 0, issues, counts }
+}
+
+export function formatIssue(issue) {
+  const head = `${issue.severity.toUpperCase().padEnd(5)} ${issue.code}`
+  const model = issue.model ? ` ${issue.model}` : ""
+  const lines = [`${head}${model}: ${issue.message}`]
+  if (issue.fix) lines.push(`      fix: ${issue.fix}`)
+  return lines.join("\n")
+}

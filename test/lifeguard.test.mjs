@@ -6,6 +6,10 @@ import { record, isDead, stale, summary, emptyHealth } from "../src/health.mjs"
 import { discover } from "../src/discover.mjs"
 import { flatten, looksFree } from "../src/catalog.mjs"
 import { tally } from "../src/probe.mjs"
+import { reliability, reliabilityReport, appendObservation } from "../src/reliability.mjs"
+import { doctor } from "../src/doctor.mjs"
+import { explain } from "../src/explain.mjs"
+import { runCanaries, SUITES } from "../src/canary.mjs"
 
 test("a 429 is a dead model", () => {
   assert.equal(classifyText("Free usage limit reached", 429).ok, false)
@@ -117,4 +121,162 @@ test("discover ignores models without tool support", () => {
 test("tally counts the three verdicts", () => {
   const counts = tally({ a: { ok: true }, b: { ok: false }, c: { ok: undefined } })
   assert.deepEqual(counts, { total: 3, alive: 1, dead: 1, unknown: 1 })
+})
+
+test("reliability needs observations before it will score a model", () => {
+  const health = emptyHealth("test")
+  const report = reliability(health, "a/b")
+  assert.equal(report.status, "unknown")
+  assert.equal(report.score, null)
+})
+
+test("reliability records a failure streak and latency percentiles", () => {
+  const health = emptyHealth("test")
+  for (let i = 0; i < 10; i++) {
+    record(health, "a/b", { ok: true, reason: "ok", latencyMs: 100 + i * 10 })
+  }
+  record(health, "a/b", { ok: false, reason: "status-429" })
+  const report = reliability(health, "a/b")
+  assert.equal(report.status, "dead")
+  assert.equal(report.samples, 11)
+  assert.equal(report.consecutiveFailures, 1)
+  assert.equal(report.successRate, 0.909)
+  assert.equal(report.p50Ms, 140)
+  assert.equal(report.p95Ms, 190)
+  assert.equal(report.confidence, "high")
+})
+
+test("reliability report sorts by score, then by tail latency", () => {
+  const health = emptyHealth("test")
+  record(health, "a/slow", { ok: true, latencyMs: 900 })
+  record(health, "b/fast", { ok: true, latencyMs: 100 })
+  const report = reliabilityReport(health)
+  assert.deepEqual(report.map((entry) => entry.key), ["b/fast", "a/slow"])
+})
+
+test("an inconclusive probe does not enter the reliability history", () => {
+  const entry = appendObservation(undefined, { ok: undefined, reason: "timeout" })
+  assert.equal(entry, undefined)
+})
+
+test("doctor accepts a healthy chain", () => {
+  const models = [
+    { key: "acme/free", providerID: "acme", tools: true, free: true, context: 100000, output: 0 },
+    { key: "acme/paid", providerID: "acme", tools: true, free: false, context: 100000, output: 1 },
+  ]
+  const report = doctor({ chain: ["acme/free", "acme/paid"], models, health: emptyHealth("test") })
+  assert.equal(report.ok, true)
+  assert.equal(report.counts.error, 0)
+})
+
+test("doctor catches duplicates, tool-less models and unreachable paid entries", () => {
+  const models = [
+    { key: "acme/free", providerID: "acme", tools: true, free: true, context: 100000, output: 0 },
+    { key: "acme/no-tools", providerID: "acme", tools: false, free: true, context: 100000, output: 0 },
+    { key: "acme/paid", providerID: "acme", tools: true, free: false, context: 100000, output: 1 },
+  ]
+  const report = doctor({
+    chain: ["acme/free", "acme/no-tools", "acme/free", "acme/paid"],
+    models,
+    health: emptyHealth("test"),
+    maxAttempts: 3,
+  })
+  const codes = report.issues.map((issue) => issue.code)
+  assert.ok(codes.includes("duplicate"))
+  assert.ok(codes.includes("no-tools"))
+  assert.ok(codes.includes("unreachable-paid"))
+  assert.equal(report.ok, false)
+})
+
+test("doctor flags a dead model and a provider without credentials", () => {
+  const health = emptyHealth("test")
+  record(health, "acme/free", { ok: false, reason: "status-429" })
+  const report = doctor({
+    chain: ["acme/free", "other/paid"],
+    models: [
+      { key: "acme/free", providerID: "acme", tools: true, free: true, context: 100000, output: 0 },
+      { key: "other/paid", providerID: "other", tools: true, free: false, context: 100000, output: 1 },
+    ],
+    health,
+    configuredProviders: ["acme"],
+    maxAttempts: 10,
+  })
+  const codes = report.issues.map((issue) => issue.code)
+  assert.ok(codes.includes("dead-model"))
+  assert.ok(codes.includes("provider-unavailable"))
+})
+
+test("explain reconstructs switches, the cause and the outcome", () => {
+  const report = explain({
+    session: { id: "ses_1", title: "test", model: { providerID: "b", id: "two" }, cost: 0.01 },
+    messages: [
+      {
+        type: "model-switched",
+        time: { created: 1 },
+        previous: { providerID: "a", id: "one" },
+        model: { providerID: "b", id: "two" },
+      },
+      {
+        type: "assistant",
+        time: { created: 2 },
+        model: { providerID: "b", id: "two" },
+        error: { type: "provider.rate-limit", status: 429, message: "Too many requests" },
+      },
+      { type: "idle", time: { created: 3 }, outcome: "failed" },
+    ],
+  })
+  assert.equal(report.verdict, "failed")
+  assert.equal(report.initialModel, "a/one")
+  assert.equal(report.finalModel, "b/two")
+  assert.deepEqual(report.switches, [{ at: 1, from: "a/one", to: "b/two" }])
+  assert.equal(report.failures.length, 1)
+  assert.equal(report.failures[0].status, 429)
+  assert.equal(report.summary.switchCount, 1)
+})
+
+test("the agent canary suite has three deterministic checks", () => {
+  assert.deepEqual(SUITES.agent, ["text", "json", "tools"])
+})
+
+test("canaries report passing capabilities and latency", async () => {
+  const responses = {
+    text: { ok: true, text: "LG_TEXT_OK", latencyMs: 10 },
+    json: { ok: true, text: '{"lifeguard":true,"marker":"LG_TEXT_OK"}', latencyMs: 20 },
+    tools: { ok: true, text: "LG_TOOL_OK", toolCalls: 1, latencyMs: 30 },
+  }
+  const adapter = {
+    async test(_model, { prompt }) {
+      const id = prompt.includes('"lifeguard"')
+        ? "json"
+        : prompt.includes("LG_TOOL_OK")
+          ? "tools"
+          : prompt.includes("LG_TEXT_OK")
+            ? "text"
+            : undefined
+      return id ? responses[id] : { ok: undefined, reason: "no-match" }
+    },
+  }
+  const report = await runCanaries({
+    adapter,
+    model: { providerID: "acme", id: "one", key: "acme/one" },
+    suite: "agent",
+  })
+  assert.equal(report.ok, true)
+  assert.deepEqual(report.capabilities, { text: true, json: true, tools: true })
+})
+
+test("a provider failure stops the canary suite immediately", async () => {
+  const adapter = {
+    async test() {
+      return { ok: false, reason: "status-429", detail: "quota" }
+    },
+  }
+  const report = await runCanaries({
+    adapter,
+    model: { providerID: "acme", id: "one", key: "acme/one" },
+    suite: "agent",
+  })
+  assert.equal(report.ok, false)
+  assert.equal(report.tests.length, 1)
+  assert.equal(report.tests[0].providerFailure, true)
 })

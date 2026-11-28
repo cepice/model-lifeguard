@@ -19,9 +19,10 @@ function makeCLIAdapter({ id, binary, args, parse }) {
       return undefined
     },
 
-    async test(model, { timeoutMs = 120_000, cwd } = {}) {
-      const result = run(binary, args(model), { timeoutMs, cwd })
-      return parse(result)
+    async test(model, { timeoutMs = 120_000, cwd, prompt = PROMPT } = {}) {
+      const startedAt = Date.now()
+      const result = run(binary, args(model, prompt), { timeoutMs, cwd })
+      return { ...parse(result), latencyMs: Date.now() - startedAt, text: result.stdout }
     },
   }
 }
@@ -32,12 +33,12 @@ export function createCodex() {
   return makeCLIAdapter({
     id: "codex",
     binary,
-    args: (model) => [
+    args: (model, prompt) => [
       "exec",
       "--skip-git-repo-check",
       "-m",
       model.id,
-      PROMPT,
+      prompt,
     ],
     parse: (result) => {
       const text = `${result.stdout}\n${result.stderr}`
@@ -59,7 +60,7 @@ export function createClaude() {
   return makeCLIAdapter({
     id: "claude",
     binary,
-    args: (model) => ["-p", PROMPT, "--model", model.id],
+    args: (model, prompt) => ["-p", prompt, "--model", model.id],
     parse: (result) => {
       const text = `${result.stdout}\n${result.stderr}`
       if (result.code === 0 && looksAnswered(result.stdout)) return { ok: true }

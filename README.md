@@ -118,6 +118,91 @@ lifeguard status
 lifeguard status --harness codex --json
 ```
 
+Every definite probe is kept as a bounded observation, so `status` can now show a
+reliability ranking for the last seven days:
+
+```
+reliability (best first, last 7 days):
+  100  limited   opencode-go/hungerg-free  2 sample(s)  p95 2490ms
+```
+
+A score below 80 or an active failure streak becomes `degraded`. The latest
+verdict still decides whether a plugin skips the model.
+
+### `doctor`
+
+Lints a chain before it costs real requests.
+
+```bash
+lifeguard doctor
+lifeguard doctor --max-attempts 10 --min-context 200000
+```
+
+It reports, with concrete fixes:
+
+- providers this harness cannot reach
+- duplicates and malformed entries
+- models without tool support
+- models that were dead at the last probe
+- paid models placed after the retry budget
+- chains longer than OpenCode's ten-attempt allowance
+- context windows below your `--min-context`
+
+```text
+ERROR unreachable-paid openrouter/~z-ai/glm-flash-latest: Entry 10 is paid but
+      OpenCode allows only 10 attempts per step.
+      fix: Move it to position 10 or earlier.
+```
+
+`doctor` exits non-zero when it finds an error, so it can be used in CI.
+
+### `canary`
+
+`"Reply OK"` only proves that a model emits tokens. A canary checks whether it
+can do agent work.
+
+```bash
+lifeguard canary --model opencode-go/hungerg-free --suite basic
+lifeguard canary --model opencode-go/hungerg-free --suite agent
+```
+
+| Suite | Checks |
+| --- | --- |
+| `basic` | exact text instruction, valid JSON |
+| `agent` | basic plus an actual tool call |
+
+```
+canary opencode-go/hungerg-free (basic) through opencode
+  PASS text 2490ms
+  PASS json 2481ms
+```
+
+Results are stored under `capabilities` in the health file. A tool call may show
+`SKIP` when the harness requires interactive permission approval — that means
+"not verified", not "broken". Provider refusals stop the suite immediately.
+
+### `explain`
+
+Reconstructs why a session ended on a different model. OpenCode only.
+
+```bash
+lifeguard explain                         # current OPENCODE_SESSION_ID
+lifeguard explain ses_e0002cc40ffed86oey41VB2diC
+lifeguard explain --json
+```
+
+```
+session: ses_e0002cc40... — Rodokmen
+outcome: completed
+models: opencode-go/hungerg-free → opencode-go/hy4-flash-free
+switches: 3, failures: 0, retries: 0
+
+switches:
+  opencode-go/hungerg-free → opencode-go/beam-free
+  opencode-go/beam-free → opencode-go/hungerg-free
+  opencode-go/hungerg-free → opencode-go/hy4-flash-free
+```
+
 ## Using the health file from a fallback plugin
 
 This is the point of the whole thing. Any plugin can read it:
@@ -145,7 +230,7 @@ The file is plain JSON, so this works in any language and any harness:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "harness": "opencode",
   "checkedAt": "2026-11-28T13:44:02.110Z",
   "models": {
@@ -153,7 +238,26 @@ The file is plain JSON, so this works in any language and any harness:
       "ok": false,
       "reason": "status-429",
       "detail": "Free usage limit reached.",
-      "checkedAt": "2026-11-28T13:44:02.110Z"
+      "checkedAt": "2026-11-28T13:44:02.110Z",
+      "observations": [
+        {
+          "ok": false,
+          "reason": "status-429",
+          "at": "2026-11-28T13:44:02.110Z"
+        }
+      ]
+    },
+    "opencode-go/hungerg-free": {
+      "ok": true,
+      "reason": "capability-failed:tools",
+      "checkedAt": "2026-11-28T15:57:51.548Z",
+      "latencyMs": 2490,
+      "capabilities": {
+        "text": true,
+        "json": true,
+        "checkedAt": "2026-11-28T15:57:51.548Z"
+      },
+      "observations": []
     }
   }
 }
@@ -199,8 +303,9 @@ On Windows, a scheduled task or OpenCode's own automations work the same way.
 
 ## Limitations
 
-- **It reacts to provider failures, not quality.** A model that answers but
-  answers badly is "alive". Judging quality needs benchmarks, not a probe.
+- **It reacts to provider failures and checks basic capability, not quality.**
+  A model that passes the canaries can still write bad code. Judging quality needs
+  benchmarks, not a probe.
 - **Free tiers rate limit.** Probing 30 models at once will trip limits and
   produce false "dead" verdicts. Keep `--concurrency` low.
 - **Prices come from models.dev**, which can lag a provider's own pricing page.
