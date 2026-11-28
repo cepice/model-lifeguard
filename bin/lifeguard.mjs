@@ -215,7 +215,7 @@ async function commandDiscover(args) {
 }
 
 async function commandStatus(args) {
-  const adapter = args.harness ? get(args.harness) : undefined
+  const adapter = args.harness ? get(args.harness) : detect()[0]
   const path = defaultPath(adapter?.id)
   const health = load(path)
   const report = summary(health)

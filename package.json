@@ -17,6 +17,7 @@
   ],
   "scripts": {
     "test": "node --test test/lifeguard.test.mjs",
+    "prepack": "node scripts/prepare-bin.mjs",
     "probe": "node bin/lifeguard.mjs probe",
     "discover": "node bin/lifeguard.mjs discover",
     "status": "node bin/lifeguard.mjs status"
@@ -33,6 +34,14 @@
     "agent"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cepice/model-lifeguard.git"
+  },
+  "homepage": "https://github.com/cepice/model-lifeguard#readme",
+  "bugs": {
+    "url": "https://github.com/cepice/model-lifeguard/issues"
+  },
   "engines": {
     "node": ">=20"
   }
