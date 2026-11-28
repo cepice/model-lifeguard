@@ -264,6 +264,92 @@ Skipped candidates are listed with reasons: `dead`, `quota-blocked`,
 `provider-unavailable`, `no-tools`, `low-reliability` or `beyond-retry-budget`.
 `--probe` holds the same cooperative lock as `probe`, but never calls `save()`.
 
+## MCP server
+
+Any MCP-capable agent can use the diagnostic layer directly.
+
+```bash
+lifeguard mcp
+# or from a checkout
+node /path/to/model-lifeguard/bin/lifeguard.mjs mcp
+```
+
+OpenCode configuration for a local checkout:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "model-lifeguard": {
+        "type": "local",
+        "command": ["node", "C:/path/to/model-lifeguard/bin/lifeguard.mjs", "mcp"]
+      }
+    }
+  }
+}
+```
+
+After an npm release, `["npx", "model-lifeguard", "mcp"]` works the same way.
+
+The server exposes:
+
+- tools: `lifeguard_status`, `lifeguard_doctor`, `lifeguard_discover`,
+  `lifeguard_shadow`, `lifeguard_explain`, `lifeguard_drift`
+- resources: `lifeguard://health`, `lifeguard://drift`
+- prompts: `diagnose-model-failure`, `audit-fallback-chain`
+
+`probe` and `canary` are deliberately **not** exposed: merely listing MCP tools
+must never be able to spend money.
+
+## Notifications
+
+```bash
+lifeguard notify --health --dry-run
+lifeguard notify --health --provider ntfy --topic my-private-topic
+lifeguard notify --drift --provider webhook --url https://example.com/hook
+lifeguard notify --title "Model alert" --message "Primary is out of quota"
+```
+
+Providers:
+
+- `desktop` — native Windows/macOS/Linux notification
+- `ntfy` — POST to `https://ntfy.sh/<topic>` or a custom `--url`
+- `webhook` — JSON POST with `source`, `title`, `message`, `level` and `at`
+
+`--health` and `--drift` build the message automatically. `--dry-run` prints the
+payload without contacting anything. Webhook URLs and topics are treated as
+secrets: they are never printed.
+
+A cron can send a weekly summary:
+
+```cron
+0 4 * * 1   lifeguard probe && lifeguard notify --health --provider ntfy --topic my-private-topic
+```
+
+## GitHub Action
+
+The repository includes a composite action at `action.yml`:
+
+```yaml
+- uses: cepice/model-lifeguard@v0.4.0
+  with:
+    command: doctor
+    args: "--json"
+```
+
+For a local checkout:
+
+```yaml
+- uses: ./path/to/model-lifeguard
+  with:
+    command: discover
+```
+
+`ci.yml` runs the tests and package dry-run. `scheduled.yml` uploads a weekly
+`discover`/`doctor` report as an artifact, with no secrets required. A scheduled
+`probe` needs a self-hosted runner with the harness CLI and its credentials;
+GitHub-hosted runners do not have them.
+
 ## Using the health file from a fallback plugin
 
 This is the point of the whole thing. Any plugin can read it:

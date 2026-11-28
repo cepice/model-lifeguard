@@ -15,7 +15,9 @@ import { explain, formatExplain } from "../src/explain.mjs"
 import { reliabilityReport } from "../src/reliability.mjs"
 import { compareSnapshots, formatDrift, loadSnapshot, makeSnapshot, saveSnapshot } from "../src/drift.mjs"
 import { shadow, formatShadow } from "../src/shadow.mjs"
-import { blockedUntil, formatCountdown, quotaState } from "../src/quota.mjs"
+import { formatCountdown } from "../src/quota.mjs"
+import { startMcpServer } from "../src/mcp.mjs"
+import { formatDriftNotification, formatHealthNotification, sendNotification } from "../src/notify.mjs"
 
 const USAGE = `model-lifeguard — know what is alive, free and cheapest
 
@@ -28,6 +30,8 @@ Usage:
   lifeguard explain   [session-id] [--harness opencode] [--json]
   lifeguard drift     [--providers a,b] [--save] [--threshold n] [--json]
   lifeguard shadow    [--harness <id>] [--chain a/b,c/d] [--from a/b] [--probe] [--json]
+  lifeguard notify    [--health|--drift] [--provider desktop|ntfy|webhook] [--dry-run]
+  lifeguard mcp       start an MCP server over stdio
   lifeguard harnesses
   lifeguard chain     [--harness <id>]
 
@@ -48,6 +52,14 @@ Options:
   --threshold n    drift: minimum price change in percent (default 5)
   --from a/b       shadow: simulate a failure on this model
   --probe          shadow: also test candidates without saving anything
+  --provider name  notify: desktop, ntfy or webhook
+  --topic name     notify: ntfy topic
+  --url url        notify: ntfy endpoint or webhook URL
+  --title text     notify: custom title
+  --message text   notify: custom message
+  --health         notify: build message from the health file
+  --drift          notify: build message from a fresh drift check
+  --dry-run        notify: show payload without sending
   --json           machine-readable output
   --concurrency n  models tested at once (default 4)
 `
@@ -504,6 +516,47 @@ async function commandShadow(args) {
   }
 }
 
+async function commandNotify(args) {
+  const adapter = args.harness ? get(args.harness) : detect()[0]
+  let payload
+
+  if (args.health === true) {
+    payload = formatHealthNotification(load(defaultPath(adapter?.id)))
+  } else if (args.drift === true) {
+    const chain = resolveChain(args)
+    const models = flatten(await catalog())
+    const providers = typeof args.providers === "string"
+      ? args.providers.split(",").map((entry) => entry.trim()).filter(Boolean)
+      : [...new Set(chain.map((key) => key.split("/")[0]))]
+    const providerSet = providers.length ? new Set(providers) : undefined
+    const current = makeSnapshot(providerSet ? models.filter((model) => providerSet.has(model.providerID)) : models)
+    const previous = loadSnapshot()
+    const report = previous ? compareSnapshots(previous, current, Number(args.threshold ?? 5)) : null
+    payload = report
+      ? formatDriftNotification(report)
+      : { title: "model-lifeguard drift", message: "No baseline yet. Run `lifeguard drift` once before enabling drift notifications.", level: "info" }
+  } else {
+    if (typeof args.title !== "string" || typeof args.message !== "string") {
+      fail("notify needs --title and --message, or --health / --drift")
+    }
+    payload = { title: args.title, message: args.message, level: args.level ?? "info" }
+  }
+
+  const provider = typeof args.provider === "string" ? args.provider : "desktop"
+  const result = await sendNotification({
+    provider,
+    ...payload,
+    topic: typeof args.topic === "string" ? args.topic : undefined,
+    url: typeof args.url === "string" ? args.url : undefined,
+    dryRun: args["dry-run"] === true,
+  })
+
+  if (args.json) console.log(JSON.stringify(result, null, 2))
+  else if (result.dryRun) console.log(`${result.title}\n${result.message}\n\n(dry run, nothing sent)`)
+  else console.log(`${result.provider}: ${result.ok ? "sent" : "failed"} (${result.detail})`)
+  if (!result.ok) process.exitCode = 1
+}
+
 const args = parseArgs(process.argv.slice(2))
 const command = args._[0] ?? "status"
 
@@ -526,6 +579,10 @@ try {
     await commandDrift(args)
   } else if (command === "shadow") {
     await commandShadow(args)
+  } else if (command === "notify") {
+    await commandNotify(args)
+  } else if (command === "mcp") {
+    startMcpServer()
   } else if (command === "harnesses") {
     commandHarnesses()
   } else if (command === "chain") {

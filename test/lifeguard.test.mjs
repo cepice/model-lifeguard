@@ -13,6 +13,8 @@ import { runCanaries, SUITES } from "../src/canary.mjs"
 import { blockedUntil, formatCountdown, quotaState, retryAfterMs } from "../src/quota.mjs"
 import { compareSnapshots, makeSnapshot } from "../src/drift.mjs"
 import { shadow } from "../src/shadow.mjs"
+import { handleRequest, TOOLS, RESOURCES, PROMPTS } from "../src/mcp.mjs"
+import { formatDriftNotification, formatHealthNotification, sendNtfy, sendWebhook, sendNotification, sendDesktop } from "../src/notify.mjs"
 
 test("a 429 is a dead model", () => {
   assert.equal(classifyText("Free usage limit reached", 429).ok, false)
@@ -389,4 +391,150 @@ test("shadow starts after the failed model when --from is given", () => {
   ]
   const report = shadow({ chain: ["acme/one", "acme/two"], models, from: "acme/one" })
   assert.equal(report.selected.key, "acme/two")
+})
+
+test("MCP initialize advertises tools, resources and prompts", async () => {
+  const response = await handleRequest({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2024-11-05" },
+  })
+  assert.equal(response.result.protocolVersion, "2024-11-05")
+  assert.equal(response.result.serverInfo.name, "model-lifeguard")
+  assert.ok(response.result.capabilities.tools)
+  assert.ok(response.result.capabilities.resources)
+  assert.ok(response.result.capabilities.prompts)
+})
+
+test("MCP lists the diagnostic tools and resources", async () => {
+  const tools = await handleRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" })
+  const resources = await handleRequest({ jsonrpc: "2.0", id: 2, method: "resources/list" })
+  assert.deepEqual(tools.result.tools, TOOLS)
+  assert.deepEqual(resources.result.resources, RESOURCES)
+  assert.ok(TOOLS.some((tool) => tool.name === "lifeguard_shadow"))
+  assert.ok(!TOOLS.some((tool) => tool.name === "lifeguard_probe"))
+})
+
+test("MCP tool calls map arguments to CLI flags", async () => {
+  const calls = []
+  const response = await handleRequest(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "lifeguard_doctor",
+        arguments: { harness: "opencode", maxAttempts: 8, minContext: 200000 },
+      },
+    },
+    { call: async (command, args) => { calls.push([command, args]); return { ok: true } } },
+  )
+  assert.deepEqual(calls, [["doctor", ["--harness", "opencode", "--max-attempts", "8", "--min-context", "200000"]]])
+  assert.equal(response.result.content[0].type, "text")
+  assert.deepEqual(JSON.parse(response.result.content[0].text), { ok: true })
+})
+
+test("MCP rejects an unknown tool", async () => {
+  const response = await handleRequest({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "lifeguard_probe", arguments: {} },
+  })
+  assert.equal(response.error.code, -32602)
+})
+
+test("MCP exposes diagnostic prompts", async () => {
+  const prompts = await handleRequest({ jsonrpc: "2.0", id: 1, method: "prompts/list" })
+  const prompt = await handleRequest({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "prompts/get",
+    params: { name: "diagnose-model-failure", arguments: { sessionID: "ses_1" } },
+  })
+  assert.deepEqual(prompts.result.prompts, PROMPTS)
+  assert.ok(prompt.result.messages[0].content.text.includes("ses_1"))
+})
+
+test("health notifications summarise dead models and quota cooldowns", () => {
+  const health = emptyHealth("test")
+  record(health, "a/dead", { ok: false, reason: "status-429" })
+  record(health, "b/waiting", { ok: false, reason: "status-429", retryAfterMs: 600_000 })
+  const payload = formatHealthNotification(health)
+  assert.equal(payload.title, "model-lifeguard health")
+  assert.ok(payload.message.includes("a/dead"))
+  assert.ok(payload.message.includes("Cooling down:"))
+  assert.equal(payload.level, "warning")
+})
+
+test("drift notifications summarise material changes", () => {
+  const payload = formatDriftNotification({
+    added: [{ key: "a/new" }],
+    removed: [{ key: "a/gone" }],
+    changed: [{ key: "a/one", changes: [{ field: "output", before: 1, after: 2 }] }],
+  })
+  assert.equal(payload.title, "model-lifeguard drift")
+  assert.ok(payload.message.includes("Removed: a/gone"))
+  assert.ok(payload.message.includes("output 1 → 2"))
+})
+
+test("ntfy delivery posts the message and title", async () => {
+  let seen
+  const result = await sendNtfy({
+    title: "health",
+    message: "one model is dead",
+    topic: "my-lifeguard",
+    fetchImpl: async (url, options) => {
+      seen = { url, options }
+      return { ok: true, status: 200 }
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(seen.url, "https://ntfy.sh/my-lifeguard")
+  assert.equal(seen.options.body, "one model is dead")
+  assert.equal(seen.options.headers.Title, "health")
+})
+
+test("webhook delivery sends a JSON event", async () => {
+  let body
+  const result = await sendWebhook({
+    title: "drift",
+    message: "price changed",
+    level: "warning",
+    url: "https://example.com/hook",
+    fetchImpl: async (_url, options) => {
+      body = JSON.parse(options.body)
+      return { ok: true, status: 204 }
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(body.source, "model-lifeguard")
+  assert.equal(body.title, "drift")
+  assert.equal(body.level, "warning")
+})
+
+test("dry-run notifications never call a provider", async () => {
+  let called = false
+  const result = await sendNotification({
+    provider: "webhook",
+    title: "test",
+    message: "nothing sent",
+    url: "https://example.com",
+    dryRun: true,
+    fetchImpl: async () => { called = true; return { ok: true } },
+  })
+  assert.equal(called, false)
+  assert.equal(result.dryRun, true)
+})
+
+test("desktop notifications use the platform command and report failures", async () => {
+  const result = await sendDesktop({
+    title: "test",
+    message: "hello",
+    spawn: (_command, _args, _options, callback) => callback(new Error("no notifier")),
+  })
+  assert.equal(result.provider, "desktop")
+  assert.equal(result.ok, false)
+  assert.ok(result.detail.includes("no notifier"))
 })

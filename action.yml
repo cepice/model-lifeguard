@@ -1,0 +1,24 @@
+name: "Model Lifeguard"
+description: "Check model health, catalog drift and fallback-chain problems."
+inputs:
+  command:
+    description: "Lifeguard command to run."
+    required: true
+    default: "doctor"
+  args:
+    description: "Extra arguments passed to the command."
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Node
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+    - name: Install model-lifeguard from this checkout
+      shell: bash
+      run: npm install --no-save --no-package-lock --ignore-scripts "${{ github.action_path }}"
+    - name: Run
+      shell: bash
+      run: '"${{ github.action_path }}/node_modules/.bin/lifeguard" "${{ inputs.command }}" ${{ inputs.args }}'

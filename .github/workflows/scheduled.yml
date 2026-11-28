@@ -1,0 +1,34 @@
+name: Weekly model report
+
+on:
+  schedule:
+    # Tuesday 04:00 UTC
+    - cron: "0 4 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install
+        run: npm install --no-package-lock --ignore-scripts
+      - name: Discover newer, free and cheaper models
+        run: node bin/lifeguard.mjs discover --json > discover.json
+      - name: Doctor the configured chain
+        continue-on-error: true
+        run: node bin/lifeguard.mjs doctor --json > doctor.json
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-lifeguard-report
+          path: |
+            discover.json
+            doctor.json
+          retention-days: 30

@@ -1,6 +1,6 @@
 ---
 name: model-lifeguard
-description: Check which LLM models are alive, capable, reliable and cheapest; lint a fallback chain; explain why a session switched models. Use when a model hits a rate limit, quota or credit error; when a fallback chain needs refreshing or debugging; when asked which models are free or cheapest right now; or when setting up a recurring check that free promo models are still active.
+description: Check which LLM models are alive, capable, reliable and cheapest; lint a fallback chain; explain why a session switched models; monitor quota resets and catalog drift; expose diagnostics to agents over MCP or send notifications. Use when a model hits a rate limit, quota or credit error; when a fallback chain needs refreshing or debugging; when asked which models are free or cheapest right now; or when setting up recurring checks.
 ---
 
 # model-lifeguard
@@ -31,6 +31,8 @@ lifeguard canary --model a/b    # test text, JSON and optionally tool calls
 lifeguard explain               # why did this session switch models?
 lifeguard drift                 # did the model catalog change?
 lifeguard shadow                # predict the next fallback, change nothing
+lifeguard notify --health       # desktop/ntfy/webhook notification
+lifeguard mcp                   # expose diagnostics over MCP stdio
 lifeguard harnesses             # which harnesses are installed
 ```
 
@@ -106,6 +108,21 @@ repriced models. It changes no harness configuration.
 skips dead, quota-blocked, unavailable, tool-less and over-budget candidates.
 `--probe` tests candidates under the cooperative lock but still writes nothing.
 Use it before changing a chain or running a paid probe.
+
+## MCP and notifications
+
+`lifeguard mcp` is a dependency-free JSON-RPC server over stdio. It exposes
+`status`, `doctor`, `discover`, `shadow`, `explain` and `drift`, plus health and
+drift resources. `probe` and `canary` are intentionally absent so listing tools
+cannot spend money.
+
+`lifeguard notify --health` or `--drift` sends a summary through `desktop`,
+`ntfy` or `webhook`. Use `--dry-run` first. Webhook URLs and ntfy topics are
+secrets and must not be printed.
+
+The repository also ships a composite GitHub Action and a weekly report
+workflow. Hosted runners can run catalog-only checks; probing a real harness
+needs a self-hosted runner with its CLI and credentials.
 
 ## The probe lock
 
