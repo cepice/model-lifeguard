@@ -21,6 +21,7 @@ import { passiveKey, passiveResult } from "../src/passive.mjs"
 import { addAccount, defaultAccountConfig, listAccounts, loadAccountConfig, recordAccountStatus, removeAccount, saveAccountConfig, selectAccount } from "../src/accounts.mjs"
 import { fetchGenericQuota, fetchOpenRouterQuota, normalizeQuota } from "../src/provider-quota.mjs"
 import { CASES, PACKS, runBenchmark } from "../src/benchmark.mjs"
+import { defaultPolicy, evaluatePolicy, loadPolicy, savePolicy } from "../src/policy.mjs"
 import { createServer } from "node:http"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -918,4 +919,81 @@ test("health stores benchmark results without marking a live model dead", () => 
   })
   assert.equal(health.models["acme/one"].ok, true)
   assert.equal(health.models["acme/one"].benchmarks.score, 33)
+})
+
+test("default policy allows a tool-capable model", () => {
+  const result = evaluatePolicy({ policy: defaultPolicy(), model: { key: "acme/one", providerID: "acme", tools: true, free: true } })
+  assert.equal(result.allowed, true)
+  assert.deepEqual(result.violations, [])
+})
+
+test("policy enforces provider/model deny lists and allowlists", () => {
+  const model = { key: "acme/one", providerID: "acme", tools: true, free: true }
+  const denied = evaluatePolicy({ policy: { ...defaultPolicy(), denyProviders: ["acme"] }, model })
+  assert.ok(denied.violations.some((entry) => entry.code === "provider-denied"))
+  const notAllowed = evaluatePolicy({ policy: { ...defaultPolicy(), allowModels: ["other/*"] }, model })
+  assert.ok(notAllowed.violations.some((entry) => entry.code === "model-not-allowed"))
+  const wildcardAllowed = evaluatePolicy({ policy: { ...defaultPolicy(), allowModels: ["acme/*"] }, model })
+  assert.equal(wildcardAllowed.allowed, true)
+})
+
+test("policy quality floor rejects unknown and low scores", () => {
+  const model = { key: "acme/one", providerID: "acme", tools: true, free: true }
+  const unknown = evaluatePolicy({ policy: { ...defaultPolicy(), qualityFloor: 70 }, model, health: emptyHealth() })
+  assert.ok(unknown.violations.some((entry) => entry.code === "quality-unknown"))
+  const health = emptyHealth()
+  health.models["acme/one"] = { benchmarks: { score: 55 } }
+  const low = evaluatePolicy({ policy: { ...defaultPolicy(), qualityFloor: 70 }, model, health })
+  assert.ok(low.violations.some((entry) => entry.code === "quality-below-floor"))
+})
+
+test("budget blocks paid models but never free models", () => {
+  const paid = { key: "acme/paid", providerID: "acme", tools: true, free: false }
+  const free = { key: "acme/free", providerID: "acme", tools: true, free: true }
+  const policy = { ...defaultPolicy(), maxMonthlyUsd: 10 }
+  assert.ok(evaluatePolicy({ policy, model: paid, monthlySpend: 10 }).violations.some((entry) => entry.code === "budget-exhausted"))
+  assert.equal(evaluatePolicy({ policy, model: free, monthlySpend: 10 }).allowed, true)
+})
+
+test("free-only windows handle overnight ranges", () => {
+  const paid = { key: "acme/paid", providerID: "acme", tools: true, free: false }
+  const policy = { ...defaultPolicy(), timezone: "UTC", freeOnlyHours: [{ start: "22:00", end: "06:00" }] }
+  const night = evaluatePolicy({ policy, model: paid, now: new Date("2026-11-29T23:00:00.000Z") })
+  const noon = evaluatePolicy({ policy, model: paid, now: new Date("2026-11-29T12:00:00.000Z") })
+  assert.equal(night.allowed, true)
+  assert.ok(noon.violations.some((entry) => entry.code === "outside-free-hours"))
+})
+
+test("policy requires tools when configured", () => {
+  const result = evaluatePolicy({
+    policy: { ...defaultPolicy(), requireTools: true },
+    model: { key: "acme/no-tools", providerID: "acme", tools: false, free: true },
+  })
+  assert.ok(result.violations.some((entry) => entry.code === "tools-required"))
+})
+
+test("policy config round-trips through disk", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-policy-"))
+  const path = join(dir, "policy.json")
+  try {
+    const saved = savePolicy({ ...defaultPolicy(), maxMonthlyUsd: 12, qualityFloor: 75 }, path)
+    assert.equal(saved.maxMonthlyUsd, 12)
+    assert.equal(loadPolicy(path).qualityFloor, 75)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("shadow skips a policy-denied model", () => {
+  const models = [
+    { key: "acme/denied", providerID: "acme", tools: true, free: false, output: 1, context: 1000 },
+    { key: "other/free", providerID: "other", tools: true, free: true, output: 0, context: 1000 },
+  ]
+  const report = shadow({
+    chain: ["acme/denied", "other/free"],
+    models,
+    policy: { ...defaultPolicy(), denyProviders: ["acme"] },
+  })
+  assert.equal(report.selected.key, "other/free")
+  assert.ok(report.skipped[0].reasons.includes("policy-provider-denied"))
 })

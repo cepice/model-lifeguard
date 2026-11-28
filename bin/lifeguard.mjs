@@ -22,6 +22,7 @@ import { buildFeed, defaultFeedConfig, feedEnabled, feedSummary, loadFeedConfig,
 import { addAccount, listAccounts, loadAccountConfig, loadAccountState, recordAccountStatus, removeAccount, saveAccountState, selectAccount } from "../src/accounts.mjs"
 import { fetchProviderQuota } from "../src/provider-quota.mjs"
 import { packNames, runBenchmark, PACKS } from "../src/benchmark.mjs"
+import { defaultPolicy, evaluatePolicy, loadPolicy, policyPath, policySummary, savePolicy } from "../src/policy.mjs"
 
 const USAGE = `model-lifeguard — know what is alive, free and cheapest
 
@@ -38,6 +39,7 @@ Usage:
   lifeguard notify    [--health|--drift] [--provider desktop|ntfy|webhook] [--dry-run]
   lifeguard feed      [--enable|--disable|--preview|--publish] [--output path] [--url url]
   lifeguard account   [list|add|remove|status|next] [--provider p] [--id x] [--env VAR]
+  lifeguard policy    [show|init|set|check] [--model a/b] [--chain a/b,c/d]
   lifeguard mcp       start an MCP server over stdio
   lifeguard harnesses
   lifeguard chain     [--harness <id>]
@@ -79,6 +81,15 @@ Options:
   --id x           account: local account label
   --env VAR        account: environment variable holding the API key
   --endpoint url   account: custom quota endpoint for generic providers
+  --max-monthly-usd n  policy: paid-model budget
+  --quality-floor n    policy: minimum benchmark score
+  --timezone zone      policy: IANA timezone for free-only windows
+  --free-hours ranges  policy: e.g. 22:00-06:00,18:00-23:00
+  --prefer-provider p  policy: preferred provider list (comma separated)
+  --deny-provider p    policy: denied provider list
+  --allow-model a/b    policy: model allowlist
+  --deny-model a/b     policy: model denylist
+  --monthly-spend n    policy check: current paid spend
   --json           machine-readable output
   --concurrency n  models tested at once (default 4)
 `
@@ -331,6 +342,8 @@ async function commandDoctor(args) {
   const adapter = args.harness ? get(args.harness) : detect()[0]
   const models = flatten(await catalog())
   const health = load(defaultPath(adapter?.id))
+  const policy = existsSync(policyPath()) ? loadPolicy() : undefined
+  const monthlySpend = Number(args["monthly-spend"] ?? process.env.LIFEGUARD_MONTHLY_SPEND_USD ?? 0)
   const detectedProviders = adapter?.listProviders ? await adapter.listProviders() : undefined
   // An empty result usually means the provider API was briefly unavailable.
   // Treating that as "no provider is reachable" would produce dozens of lies.
@@ -345,6 +358,8 @@ async function commandDoctor(args) {
     configuredProviders,
     maxAttempts: Number.isFinite(maxAttempts) && maxAttempts > 0 ? maxAttempts : 10,
     minContext: Number.isFinite(minContext) && minContext >= 0 ? minContext : 0,
+    policy,
+    monthlySpend: Number.isFinite(monthlySpend) ? monthlySpend : 0,
   })
 
   if (args.json) {
@@ -533,6 +548,8 @@ async function commandShadow(args) {
   const adapter = args.harness ? get(args.harness) : detect()[0]
   const models = flatten(await catalog())
   const health = load(defaultPath(adapter?.id))
+  const policy = existsSync(policyPath()) ? loadPolicy() : undefined
+  const monthlySpend = Number(args["monthly-spend"] ?? process.env.LIFEGUARD_MONTHLY_SPEND_USD ?? 0)
   const detectedProviders = adapter?.listProviders ? await adapter.listProviders() : undefined
   const configuredProviders = detectedProviders?.length ? detectedProviders : undefined
   const maxAttempts = Number(args["max-attempts"] ?? 10)
@@ -546,6 +563,8 @@ async function commandShadow(args) {
     from: typeof args.from === "string" ? args.from : null,
     maxAttempts: Number.isFinite(maxAttempts) && maxAttempts > 0 ? maxAttempts : 10,
     minScore: Number.isFinite(minScore) && minScore >= 0 ? minScore : 0,
+    policy,
+    monthlySpend: Number.isFinite(monthlySpend) ? monthlySpend : 0,
   })
 
   if (args.probe === true) {
@@ -630,6 +649,83 @@ async function commandNotify(args) {
   else if (result.dryRun) console.log(`${result.title}\n${result.message}\n\n(dry run, nothing sent)`)
   else console.log(`${result.provider}: ${result.ok ? "sent" : "failed"} (${result.detail})`)
   if (!result.ok) process.exitCode = 1
+}
+
+async function commandPolicy(args) {
+  const subcommand = args._[1] ?? "show"
+  const splitList = (value) => typeof value === "string" ? value.split(",").map((entry) => entry.trim()).filter(Boolean) : undefined
+
+  if (subcommand === "init") {
+    const policy = savePolicy(defaultPolicy())
+    if (args.json) console.log(JSON.stringify(policy, null, 2))
+    else console.log(`policy created: ${policyPath()}`)
+    return
+  }
+
+  if (subcommand === "set") {
+    const policy = loadPolicy()
+    if (typeof args.timezone === "string") policy.timezone = args.timezone
+    if (typeof args["max-monthly-usd"] === "string") policy.maxMonthlyUsd = Number(args["max-monthly-usd"])
+    if (typeof args["quality-floor"] === "string") policy.qualityFloor = Number(args["quality-floor"])
+    if (typeof args["free-hours"] === "string") {
+      policy.freeOnlyHours = args["free-hours"].split(",").map((range) => {
+        const [start, end] = range.trim().split("-")
+        return { start, end }
+      }).filter((window) => window.start && window.end)
+    }
+    for (const [flag, field] of [
+      ["prefer-provider", "preferProviders"],
+      ["deny-provider", "denyProviders"],
+      ["allow-model", "allowModels"],
+      ["deny-model", "denyModels"],
+    ]) {
+      const value = splitList(args[flag])
+      if (value) policy[field] = value
+    }
+    const saved = savePolicy(policy)
+    if (args.json) console.log(JSON.stringify(saved, null, 2))
+    else console.log(`policy updated: ${policyPath()}`)
+    return
+  }
+
+  if (subcommand === "show") {
+    const policy = loadPolicy()
+    if (args.json) console.log(JSON.stringify(policy, null, 2))
+    else console.log(JSON.stringify(policySummary(policy), null, 2))
+    return
+  }
+
+  if (subcommand === "check") {
+    const adapter = args.harness ? get(args.harness) : detect()[0]
+    const health = load(defaultPath(adapter?.id))
+    const models = flatten(await catalog())
+    const byKey = new Map(models.map((model) => [model.key, model]))
+    const keys = typeof args.model === "string"
+      ? [args.model]
+      : resolveChain(args)
+    if (!keys.length) fail("policy check needs --model or a configured --chain")
+    const policy = loadPolicy()
+    const monthlySpend = Number(args["monthly-spend"] ?? process.env.LIFEGUARD_MONTHLY_SPEND_USD ?? 0)
+    const results = keys.map((key) => {
+      const slash = key.indexOf("/")
+      const model = byKey.get(key) ?? { key, providerID: key.slice(0, slash), id: key.slice(slash + 1) }
+      return evaluatePolicy({
+        policy,
+        model,
+        health,
+        monthlySpend: Number.isFinite(monthlySpend) ? monthlySpend : 0,
+      })
+    })
+    if (args.json) console.log(JSON.stringify(results, null, 2))
+    else for (const result of results) {
+      console.log(`${result.allowed ? "ALLOW" : "DENY "} ${result.key}${result.preferred ? " (preferred provider)" : ""}`)
+      for (const violation of result.violations) console.log(`      ${violation.code}: ${violation.message}`)
+    }
+    if (results.some((result) => !result.allowed)) process.exitCode = 1
+    return
+  }
+
+  fail(`unknown policy command: ${subcommand}`)
 }
 
 async function commandAccount(args) {
@@ -795,6 +891,8 @@ try {
     await commandFeed(args)
   } else if (command === "account") {
     await commandAccount(args)
+  } else if (command === "policy") {
+    await commandPolicy(args)
   } else if (command === "mcp") {
     startMcpServer()
   } else if (command === "harnesses") {

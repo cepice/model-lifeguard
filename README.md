@@ -490,12 +490,57 @@ Rules:
 
 These are capability checks, not a claim about general model quality.
 
+## Policy engine
+
+`policy.json` expresses user-authored constraints. It never chooses a model on
+its own; it answers whether a candidate is allowed.
+
+```bash
+lifeguard policy init
+lifeguard policy set --timezone Europe/Prague --max-monthly-usd 10 --quality-floor 70
+lifeguard policy set --free-hours 22:00-06:00 --deny-provider refuseless
+lifeguard policy set --allow-model "opencode-go/*,openrouter/z-ai/*"
+lifeguard policy show
+lifeguard policy check --chain "opencode-go/hungerg-free,refuseless/deepseek-v4.1-flash-fast" \
+  --monthly-spend 11
+```
+
+Example policy:
+
+```json
+{
+  "version": 1,
+  "timezone": "Europe/Prague",
+  "maxMonthlyUsd": 10,
+  "qualityFloor": 70,
+  "freeOnlyHours": [{ "start": "22:00", "end": "06:00" }],
+  "preferProviders": ["opencode-go"],
+  "denyProviders": ["refuseless"],
+  "allowModels": [],
+  "denyModels": [],
+  "requireTools": true
+}
+```
+
+Rules:
+
+- `freeOnlyHours` supports overnight ranges and uses an IANA timezone
+- `maxMonthlyUsd` blocks paid models once supplied spend reaches the budget;
+  `LIFEGUARD_MONTHLY_SPEND_USD` can provide it automatically
+- `qualityFloor` uses the latest stored benchmark score; missing scores are
+  rejected rather than guessed
+- provider/model allowlists and denylists support `*` and `?` wildcards
+- `doctor` reports policy violations as errors
+- `shadow` skips policy-denied candidates and shows the exact rule
+
+`policy check` exits non-zero when any candidate is denied, so it is safe in CI.
+
 ## GitHub Action
 
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v0.9.0
+- uses: cepice/model-lifeguard@v1.0.0
   with:
     command: doctor
     args: "--json"

@@ -7,6 +7,7 @@
 - **0.7** — passive health from real sessions: done
 - **0.8** — quota API and account pools: done
 - **0.9** — deterministic quality benchmarks: done
+- **1.0** — policy engine: done
 
 ## 0.6 — community intelligence
 

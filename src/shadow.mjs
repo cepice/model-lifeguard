@@ -7,6 +7,7 @@
 import { isDead } from "./health.mjs"
 import { quotaState, formatCountdown } from "./quota.mjs"
 import { reliability } from "./reliability.mjs"
+import { evaluatePolicy } from "./policy.mjs"
 
 export function shadow({
   chain = [],
@@ -16,6 +17,9 @@ export function shadow({
   from = null,
   maxAttempts = 10,
   minScore = 0,
+  policy,
+  now = new Date(),
+  monthlySpend = 0,
 }) {
   const byKey = new Map(models.map((model) => [model.key, model]))
   const providerSet = configuredProviders?.length ? new Set(configuredProviders) : undefined
@@ -44,6 +48,16 @@ export function shadow({
       reasons.push(`low-reliability:${score.score}`)
     }
     if (position > maxAttempts) reasons.push("beyond-retry-budget")
+    if (policy) {
+      const verdict = evaluatePolicy({
+        policy,
+        model: model ?? { key, providerID: key.split("/")[0], id: key.slice(key.indexOf("/") + 1) },
+        health,
+        now,
+        monthlySpend,
+      })
+      for (const violation of verdict.violations) reasons.push(`policy-${violation.code}`)
+    }
 
     if (reasons.length) {
       skipped.push({ key, position, reasons })

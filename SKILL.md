@@ -35,6 +35,7 @@ lifeguard shadow                # predict the next fallback, change nothing
 lifeguard notify --health       # desktop/ntfy/webhook notification
 lifeguard feed --preview         # inspect the opt-in community payload
 lifeguard account status         # quota and account-pool health
+lifeguard policy check            # enforce budget, hours, provider and quality rules
 lifeguard mcp                   # expose diagnostics over MCP stdio
 lifeguard harnesses             # which harnesses are installed
 ```
@@ -140,6 +141,10 @@ next usable account. Never print or persist the key itself.
 `lifeguard bench` runs deterministic capability packs. Paid models require
 `--allow-paid`; generated code is never executed and a low score does not make a
 live model "dead".
+
+`lifeguard policy` enforces user-authored rules: free-only hours, monthly budget,
+provider/model allowlists, denylists, tool support and a benchmark quality floor.
+Never change policy or monthly spend without explicit user consent.
 
 The repository also ships a composite GitHub Action and a weekly report
 workflow. Hosted runners can run catalog-only checks; probing a real harness

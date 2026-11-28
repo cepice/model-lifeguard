@@ -7,6 +7,7 @@
 import { formatCost, looksFree } from "./catalog.mjs"
 import { isDead, stale } from "./health.mjs"
 import { quotaState, formatCountdown } from "./quota.mjs"
+import { evaluatePolicy } from "./policy.mjs"
 
 /**
  * @param chain               ["provider/model", ...]
@@ -23,6 +24,9 @@ export function doctor({
   maxAttempts = 10,
   freeFirst = true,
   minContext = 0,
+  policy,
+  now = new Date(),
+  monthlySpend = 0,
 }) {
   const issues = []
   const add = (severity, code, message, fix, model) => {
@@ -109,6 +113,12 @@ export function doctor({
         `Available again at ${quota.until}.`,
         key,
       )
+    }
+    if (policy) {
+      const verdict = evaluatePolicy({ policy, model: model ?? { key, providerID, id: key.slice(key.indexOf("/") + 1) }, health, now, monthlySpend })
+      for (const violation of verdict.violations) {
+        add("error", `policy-${violation.code}`, violation.message, "Change the model or the policy.", key)
+      }
     }
   })
 
