@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { homedir } from "node:os"
 import { appendObservation } from "./reliability.mjs"
+import { blockedUntil, quotaState, retryAfterMs } from "./quota.mjs"
 
 export function defaultPath(harness) {
   const base = process.env.LIFEGUARD_HOME ?? join(homedir(), ".model-lifeguard")
@@ -15,7 +16,7 @@ export function defaultPath(harness) {
 }
 
 export function emptyHealth(harness) {
-  return { version: 2, harness: harness ?? null, checkedAt: null, models: {} }
+  return { version: 3, harness: harness ?? null, checkedAt: null, models: {} }
 }
 
 export function load(path) {
@@ -47,6 +48,18 @@ export function record(health, key, result) {
   const previous = health.models[key] ?? {}
   const at = new Date().toISOString()
   const observed = appendObservation(previous, result, at)
+  const until = result.ok ? undefined : blockedUntil(result)
+  const quota = result.ok
+    ? undefined
+    : until
+      ? {
+          blockedUntil: until,
+          retryAfterMs: retryAfterMs(result) ?? null,
+          reason: result.reason ?? null,
+          checkedAt: at,
+        }
+      : previous.quota
+
   health.models[key] = {
     ...observed,
     ok: result.ok,
@@ -55,6 +68,7 @@ export function record(health, key, result) {
     checkedAt: at,
     ...(Number.isFinite(result.latencyMs) ? { latencyMs: Math.max(0, Math.round(result.latencyMs)) } : {}),
     ...(result.capabilities ? { capabilities: { ...result.capabilities, checkedAt: at } } : {}),
+    ...(quota ? { quota } : { quota: undefined }),
   }
   return health
 }
@@ -77,10 +91,20 @@ export function summary(health) {
   const entries = Object.entries(health?.models ?? {})
   const alive = entries.filter(([, e]) => e?.ok === true)
   const dead = entries.filter(([, e]) => e?.ok === false)
+  const blocked = entries
+    .map(([key, entry]) => ({ key, entry, state: quotaState(entry) }))
+    .filter(({ state }) => state.blocked)
+    .map(({ key, entry, state }) => ({
+      key,
+      until: state.until,
+      remainingMs: state.remainingMs,
+      reason: entry?.quota?.reason ?? entry?.reason ?? null,
+    }))
   return {
     checkedAt: health?.checkedAt ?? null,
     total: entries.length,
     alive: alive.map(([key]) => key),
     dead: dead.map(([key, e]) => ({ key, reason: e.reason, checkedAt: e.checkedAt })),
+    blocked,
   }
 }

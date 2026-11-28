@@ -6,6 +6,7 @@
 
 import { formatCost, looksFree } from "./catalog.mjs"
 import { isDead, stale } from "./health.mjs"
+import { quotaState, formatCountdown } from "./quota.mjs"
 
 /**
  * @param chain               ["provider/model", ...]
@@ -98,6 +99,16 @@ export function doctor({
     if (isDead(health, key)) {
       const reason = health.models[key]?.reason ?? "failed"
       add("warn", "dead-model", `Entry ${position} was dead at the last probe: ${key} (${reason})`, "Skipped automatically until it recovers.", key)
+    }
+    const quota = quotaState(health?.models?.[key])
+    if (quota.blocked) {
+      add(
+        "warn",
+        "quota-blocked",
+        `Entry ${position} is cooling down for ${formatCountdown(quota.remainingMs)}: ${key}`,
+        `Available again at ${quota.until}.`,
+        key,
+      )
     }
   })
 

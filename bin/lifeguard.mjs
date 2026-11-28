@@ -13,6 +13,9 @@ import { runCanaries, suiteNames, SUITES } from "../src/canary.mjs"
 import { doctor, formatIssue } from "../src/doctor.mjs"
 import { explain, formatExplain } from "../src/explain.mjs"
 import { reliabilityReport } from "../src/reliability.mjs"
+import { compareSnapshots, formatDrift, loadSnapshot, makeSnapshot, saveSnapshot } from "../src/drift.mjs"
+import { shadow, formatShadow } from "../src/shadow.mjs"
+import { blockedUntil, formatCountdown, quotaState } from "../src/quota.mjs"
 
 const USAGE = `model-lifeguard — know what is alive, free and cheapest
 
@@ -23,6 +26,8 @@ Usage:
   lifeguard doctor    [--harness <id>] [--max-attempts n] [--min-context n] [--json]
   lifeguard canary    [--harness <id>] --model <a/b> [--suite basic|agent] [--json]
   lifeguard explain   [session-id] [--harness opencode] [--json]
+  lifeguard drift     [--providers a,b] [--save] [--threshold n] [--json]
+  lifeguard shadow    [--harness <id>] [--chain a/b,c/d] [--from a/b] [--probe] [--json]
   lifeguard harnesses
   lifeguard chain     [--harness <id>]
 
@@ -39,6 +44,10 @@ Options:
   --session id     session to explain (default: OPENCODE_SESSION_ID)
   --max-attempts n retry budget used by doctor (default 10)
   --min-context n  minimum context tokens checked by doctor
+  --save           drift: write the current catalog as the new baseline
+  --threshold n    drift: minimum price change in percent (default 5)
+  --from a/b       shadow: simulate a failure on this model
+  --probe          shadow: also test candidates without saving anything
   --json           machine-readable output
   --concurrency n  models tested at once (default 4)
 `
@@ -246,6 +255,12 @@ async function commandStatus(args) {
     console.log("\ndead (skipped until they come back):")
     for (const entry of report.dead) console.log(`  ${entry.key}  ${entry.reason ?? ""}`)
   }
+  if (report.blocked?.length) {
+    console.log("\nquota cooldowns:")
+    for (const entry of report.blocked) {
+      console.log(`  ${entry.key}  ready in ${formatCountdown(entry.remainingMs)} (${entry.reason ?? "rate limit"})`)
+    }
+  }
   if (reliability.length) {
     console.log("\nreliability (best first, last 7 days):")
     for (const entry of reliability.slice(0, 15)) {
@@ -393,6 +408,102 @@ async function commandExplain(args) {
   else console.log(formatExplain(report))
 }
 
+async function commandDrift(args) {
+  const chain = resolveChain(args)
+  const models = flatten(await catalog())
+  const providers = typeof args.providers === "string"
+    ? args.providers.split(",").map((entry) => entry.trim()).filter(Boolean)
+    : [...new Set(chain.map((key) => key.split("/")[0]))]
+  const providerSet = providers.length ? new Set(providers) : undefined
+  const scoped = providerSet ? models.filter((model) => providerSet.has(model.providerID)) : models
+
+  const current = makeSnapshot(scoped)
+  const previous = loadSnapshot()
+  const threshold = Number(args.threshold ?? 5)
+  const report = previous
+    ? compareSnapshots(previous, current, Number.isFinite(threshold) ? threshold : 5)
+    : { baseline: true, checkedAt: current.savedAt, previousAt: null, counts: { added: 0, removed: 0, changed: 0 } }
+
+  if (!previous || args.save === true) saveSnapshot(current)
+
+  if (args.json) {
+    console.log(JSON.stringify({ ...report, saved: !previous || args.save === true }, null, 2))
+    return
+  }
+
+  if (!previous) {
+    console.log(`drift: baseline saved with ${Object.keys(current.models).length} model(s)`)
+    console.log("Run again after the catalog changes to see a comparison.")
+    return
+  }
+  console.log(formatDrift(report))
+  if (args.save === true) console.log("\nnew baseline saved")
+}
+
+async function commandShadow(args) {
+  const chain = resolveChain(args)
+  if (!chain.length) fail("no chain configured. Use --chain provider/model,provider/model")
+  const adapter = args.harness ? get(args.harness) : detect()[0]
+  const models = flatten(await catalog())
+  const health = load(defaultPath(adapter?.id))
+  const detectedProviders = adapter?.listProviders ? await adapter.listProviders() : undefined
+  const configuredProviders = detectedProviders?.length ? detectedProviders : undefined
+  const maxAttempts = Number(args["max-attempts"] ?? 10)
+  const minScore = Number(args["min-score"] ?? 0)
+
+  const report = shadow({
+    chain,
+    models,
+    health,
+    configuredProviders,
+    from: typeof args.from === "string" ? args.from : null,
+    maxAttempts: Number.isFinite(maxAttempts) && maxAttempts > 0 ? maxAttempts : 10,
+    minScore: Number.isFinite(minScore) && minScore >= 0 ? minScore : 0,
+  })
+
+  if (args.probe === true) {
+    if (!adapter) fail("no harness available for --probe")
+    const from = typeof args.from === "string" ? chain.indexOf(args.from) : -1
+    const keys = from >= 0
+      ? [...chain.slice(from + 1), ...chain.slice(0, from)]
+      : [...chain]
+    const byKey = new Map(models.map((model) => [model.key, model]))
+    const results = []
+    const useLock = args["no-lock"] !== true
+    if (useLock) {
+      clearIfAbandoned()
+      acquire()
+    }
+    try {
+      for (const key of keys) {
+        const model = byKey.get(key)
+        if (!model) continue
+        if (!looksFree(model) && args.paid !== true) continue
+        const result = await adapter.test(model, { timeoutMs: Number(args.timeout ?? 60_000) })
+        results.push({ key, ok: result.ok, reason: result.reason, latencyMs: result.latencyMs })
+        console.log(`${result.ok === true ? "OK  " : result.ok === false ? "DEAD" : "SKIP"} ${key}${result.ok === false ? ` (${result.reason})` : ""}`)
+        if (result.ok === true) break
+      }
+    } finally {
+      if (useLock) release()
+    }
+    report.probe = {
+      tested: results.length,
+      firstWorking: results.find((entry) => entry.ok === true)?.key ?? null,
+      results,
+    }
+  }
+
+  if (args.json) console.log(JSON.stringify(report, null, 2))
+  else {
+    console.log(formatShadow(report))
+    if (report.probe) {
+      console.log("\nprobe (shadow, nothing saved):")
+      console.log(`  first working: ${report.probe.firstWorking ?? "none"}`)
+    }
+  }
+}
+
 const args = parseArgs(process.argv.slice(2))
 const command = args._[0] ?? "status"
 
@@ -411,6 +522,10 @@ try {
     await commandCanary(args)
   } else if (command === "explain") {
     await commandExplain(args)
+  } else if (command === "drift") {
+    await commandDrift(args)
+  } else if (command === "shadow") {
+    await commandShadow(args)
   } else if (command === "harnesses") {
     commandHarnesses()
   } else if (command === "chain") {

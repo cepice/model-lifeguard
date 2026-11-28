@@ -97,6 +97,8 @@ export function create() {
           return {
             ...verdict,
             latencyMs: Date.now() - startedAt,
+            retryAfterMs: error.retryAfterMs ?? undefined,
+            blockedUntil: error.blockedUntil ?? undefined,
             detail: verdict.detail ?? String(error.message ?? "").slice(0, 200),
           }
         }

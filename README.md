@@ -203,6 +203,67 @@ switches:
   opencode-go/hungerg-free → opencode-go/hy4-flash-free
 ```
 
+### Quota and reset tracking
+
+A 429 with `retryAfterMs` or a `Retry-After` header now becomes an absolute
+`blockedUntil` timestamp. It is stored in the health file and shown as a
+countdown by `status`:
+
+```
+quota cooldowns:
+  opencode/hy4-flash-free  ready in 8h 33m (status-429)
+```
+
+`doctor` reports the same entries as `quota-blocked`, and a successful probe
+clears the cooldown. A known reset is respected; a model is not retried just
+because a few minutes passed.
+
+### `drift`
+
+Compares the current `models.dev` catalog with the last saved snapshot and
+reports added, removed and materially changed models.
+
+```bash
+lifeguard drift                 # first run saves a baseline
+lifeguard drift --save          # compare, then replace the baseline
+lifeguard drift --threshold 10  # only price moves of 10%+ 
+```
+
+```
+drift: 2 added, 1 removed, 3 changed
+previous snapshot: 2026-11-28T16:10:49.044Z
+
+changed:
+  ~ openrouter/x  output: 0.08 → 0.12 (+50%)
+```
+
+The snapshot lives at `~/.model-lifeguard/catalog-snapshot.json`. It is data,
+not configuration — nothing in your harness changes.
+
+### `shadow`
+
+Predicts what would happen on the next failure, without writing health data or
+editing configuration.
+
+```bash
+lifeguard shadow
+lifeguard shadow --from opencode-go/hungerg-free
+lifeguard shadow --probe          # test candidates, still save nothing
+lifeguard shadow --probe --paid   # allow paid models in the probe
+```
+
+```
+shadow: from opencode-go/hungerg-free
+would switch to: opencode-go/hy4-flash-free (position 2)
+estimated: free, reliability 100/100
+
+no health file or configuration was changed.
+```
+
+Skipped candidates are listed with reasons: `dead`, `quota-blocked`,
+`provider-unavailable`, `no-tools`, `low-reliability` or `beyond-retry-budget`.
+`--probe` holds the same cooperative lock as `probe`, but never calls `save()`.
+
 ## Using the health file from a fallback plugin
 
 This is the point of the whole thing. Any plugin can read it:
@@ -230,7 +291,7 @@ The file is plain JSON, so this works in any language and any harness:
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "harness": "opencode",
   "checkedAt": "2026-11-28T13:44:02.110Z",
   "models": {
@@ -239,6 +300,12 @@ The file is plain JSON, so this works in any language and any harness:
       "reason": "status-429",
       "detail": "Free usage limit reached.",
       "checkedAt": "2026-11-28T13:44:02.110Z",
+      "quota": {
+        "blockedUntil": "2026-11-28T22:17:02.110Z",
+        "retryAfterMs": 30780000,
+        "reason": "status-429",
+        "checkedAt": "2026-11-28T13:44:02.110Z"
+      },
       "observations": [
         {
           "ok": false,
@@ -290,6 +357,7 @@ Free tiers change weekly; prices change monthly. Two crons is enough:
 
 ```cron
 0 4 * * 1   lifeguard probe    >> ~/.model-lifeguard/probe.log 2>&1
+0 4 * * 2   lifeguard drift    >> ~/.model-lifeguard/drift.log 2>&1
 0 5 1 * *   lifeguard discover >> ~/.model-lifeguard/discover.log 2>&1
 ```
 

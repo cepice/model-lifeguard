@@ -10,6 +10,9 @@ import { reliability, reliabilityReport, appendObservation } from "../src/reliab
 import { doctor } from "../src/doctor.mjs"
 import { explain } from "../src/explain.mjs"
 import { runCanaries, SUITES } from "../src/canary.mjs"
+import { blockedUntil, formatCountdown, quotaState, retryAfterMs } from "../src/quota.mjs"
+import { compareSnapshots, makeSnapshot } from "../src/drift.mjs"
+import { shadow } from "../src/shadow.mjs"
 
 test("a 429 is a dead model", () => {
   assert.equal(classifyText("Free usage limit reached", 429).ok, false)
@@ -279,4 +282,111 @@ test("a provider failure stops the canary suite immediately", async () => {
   assert.equal(report.ok, false)
   assert.equal(report.tests.length, 1)
   assert.equal(report.tests[0].providerFailure, true)
+})
+
+test("retryAfterMs is read from an OpenCode error field", () => {
+  assert.equal(retryAfterMs({ retryAfterMs: 90_000 }), 90_000)
+})
+
+test("retryAfterMs is read from a textual delay", () => {
+  assert.equal(retryAfterMs({ detail: "Rate limit exceeded, try again in 30 minutes" }), 1_800_000)
+})
+
+test("HTTP Retry-After in seconds is converted to milliseconds", () => {
+  assert.equal(retryAfterMs({ headers: { "retry-after": "45" } }), 45_000)
+})
+
+test("blockedUntil becomes an absolute timestamp", () => {
+  const now = Date.parse("2026-11-28T12:00:00.000Z")
+  const until = blockedUntil({ retryAfterMs: 60_000 }, now)
+  assert.equal(until, "2026-11-28T12:01:00.000Z")
+  const state = quotaState({ quota: { blockedUntil: until } }, now)
+  assert.equal(state.blocked, true)
+  assert.equal(state.remainingMs, 60_000)
+})
+
+test("an expired quota is no longer blocking", () => {
+  const state = quotaState({ quota: { blockedUntil: "2026-11-28T11:00:00.000Z" } }, Date.parse("2026-11-28T12:00:00.000Z"))
+  assert.equal(state.blocked, false)
+})
+
+test("countdowns are readable", () => {
+  assert.equal(formatCountdown(0), "ready")
+  assert.equal(formatCountdown(45_000), "45s")
+  assert.equal(formatCountdown(90_000), "1m 30s")
+  assert.equal(formatCountdown(3_660_000), "1h 1m")
+})
+
+test("health records a quota reset and clears it on success", () => {
+  const health = emptyHealth("test")
+  record(health, "a/b", { ok: false, reason: "status-429", retryAfterMs: 120_000 })
+  assert.ok(health.models["a/b"].quota.blockedUntil)
+  assert.equal(health.models["a/b"].quota.retryAfterMs, 120_000)
+  record(health, "a/b", { ok: true, reason: "ok" })
+  assert.equal(health.models["a/b"].quota, undefined)
+})
+
+test("drift detects removed, added and repriced models", () => {
+  const previous = makeSnapshot([
+    { key: "a/one", input: 1, output: 2, context: 1000, tools: true, released: 0 },
+    { key: "a/gone", input: 1, output: 1, context: 1000, tools: true, released: 0 },
+  ])
+  const current = makeSnapshot([
+    { key: "a/one", input: 1, output: 4, context: 1000, tools: true, released: 0 },
+    { key: "a/new", input: 0, output: 0, context: 1000, tools: true, released: 0 },
+  ])
+  const report = compareSnapshots(previous, current)
+  assert.deepEqual(report.removed.map((entry) => entry.key), ["a/gone"])
+  assert.deepEqual(report.added.map((entry) => entry.key), ["a/new"])
+  assert.equal(report.changed[0].changes[0].field, "output")
+  assert.ok(report.changed[0].changes[0].percent >= 99)
+})
+
+test("drift ignores price noise below the threshold", () => {
+  const previous = makeSnapshot([{ key: "a/one", input: 1, output: 1, context: 1000, tools: true, released: 0 }])
+  const current = makeSnapshot([{ key: "a/one", input: 1, output: 1.01, context: 1000, tools: true, released: 0 }])
+  assert.equal(compareSnapshots(previous, current).counts.changed, 0)
+})
+
+test("shadow skips dead, quota-blocked and unconfigured models", () => {
+  const health = emptyHealth("test")
+  record(health, "acme/dead", { ok: false, reason: "status-429" })
+  record(health, "acme/waiting", { ok: false, reason: "status-429", retryAfterMs: 600_000 })
+  const models = [
+    { key: "acme/dead", providerID: "acme", tools: true, free: true, output: 0, context: 1000 },
+    { key: "acme/waiting", providerID: "acme", tools: true, free: true, output: 0, context: 1000 },
+    { key: "other/paid", providerID: "other", tools: true, free: false, output: 5, context: 1000 },
+    { key: "acme/free", providerID: "acme", tools: true, free: true, output: 0, context: 1000 },
+  ]
+  const report = shadow({
+    chain: ["acme/dead", "acme/waiting", "other/paid", "acme/free"],
+    models,
+    health,
+    configuredProviders: ["acme"],
+  })
+  assert.equal(report.selected.key, "acme/free")
+  const codes = report.skipped.flatMap((entry) => entry.reasons)
+  assert.ok(codes.some((code) => code === "dead"))
+  assert.ok(codes.some((code) => code.startsWith("quota-blocked")))
+  assert.ok(codes.includes("provider-unavailable"))
+  assert.deepEqual(report.changes, { health: false, config: false })
+})
+
+test("shadow honours the retry budget", () => {
+  const models = [
+    { key: "acme/one", providerID: "acme", tools: true, free: true, output: 0, context: 1000 },
+    { key: "acme/two", providerID: "acme", tools: true, free: false, output: 5, context: 1000 },
+  ]
+  const report = shadow({ chain: ["acme/one", "acme/two"], models, maxAttempts: 1 })
+  assert.equal(report.selected.key, "acme/one")
+  assert.equal(report.budget.withinBudget, true)
+})
+
+test("shadow starts after the failed model when --from is given", () => {
+  const models = [
+    { key: "acme/one", providerID: "acme", tools: true, free: true, output: 0, context: 1000 },
+    { key: "acme/two", providerID: "acme", tools: true, free: true, output: 0, context: 1000 },
+  ]
+  const report = shadow({ chain: ["acme/one", "acme/two"], models, from: "acme/one" })
+  assert.equal(report.selected.key, "acme/two")
 })

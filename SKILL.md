@@ -29,6 +29,8 @@ lifeguard status                # latest verdicts plus a reliability ranking
 lifeguard doctor                # lint the chain and suggest concrete fixes
 lifeguard canary --model a/b    # test text, JSON and optionally tool calls
 lifeguard explain               # why did this session switch models?
+lifeguard drift                 # did the model catalog change?
+lifeguard shadow                # predict the next fallback, change nothing
 lifeguard harnesses             # which harnesses are installed
 ```
 
@@ -89,6 +91,21 @@ interactive permission, not that the model is broken.
 `explain` uses an OpenCode session transcript to list switches, the provider
 error that caused them, the final outcome and the cost. It needs no extra
 logging.
+
+## Quota, drift and shadow
+
+A 429 carrying `retryAfterMs` or `Retry-After` becomes an absolute
+`blockedUntil` in the health file. `status` shows the countdown and `doctor`
+flags it as `quota-blocked`. Never retry such a model before that time.
+
+`drift` saves a compact catalog snapshot under
+`~/.model-lifeguard/catalog-snapshot.json` and reports added, removed and
+repriced models. It changes no harness configuration.
+
+`shadow` predicts the next fallback from the chain, health and provider list. It
+skips dead, quota-blocked, unavailable, tool-less and over-budget candidates.
+`--probe` tests candidates under the cooperative lock but still writes nothing.
+Use it before changing a chain or running a paid probe.
 
 ## The probe lock
 
