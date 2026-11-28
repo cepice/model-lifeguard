@@ -127,6 +127,10 @@ step that shares it. Never enable or publish it without explicit user consent.
 The payload contains public model IDs and coarse health signals only; prompts,
 answers, keys, session IDs, project names and raw errors are stripped in code.
 
+The optional `integrations/opencode` plugin records passive health from real
+session steps into the same health file. It ignores synthetic probe sessions and
+never stores prompt or response text.
+
 The repository also ships a composite GitHub Action and a weekly report
 workflow. Hosted runners can run catalog-only checks; probing a real harness
 needs a self-hosted runner with its CLI and credentials.

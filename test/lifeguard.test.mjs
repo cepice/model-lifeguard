@@ -17,6 +17,7 @@ import { handleRequest, TOOLS, RESOURCES, PROMPTS } from "../src/mcp.mjs"
 import { formatDriftNotification, formatHealthNotification, sendNtfy, sendWebhook, sendNotification, sendDesktop } from "../src/notify.mjs"
 import { buildFeed, defaultFeedConfig, feedSummary, loadFeedConfig, mergeFeed, publishFeed, reasonCategory, sanitizeFeedPayload, saveFeedConfig } from "../src/feed.mjs"
 import { createAggregator } from "../server/aggregator.mjs"
+import { passiveKey, passiveResult } from "../src/passive.mjs"
 import { createServer } from "node:http"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -751,4 +752,42 @@ test("aggregator rejects unauthenticated posts when a token is configured", asyn
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }
+})
+
+test("passive success records model, latency and source without content", () => {
+  const result = passiveResult(
+    { model: { providerID: "acme", id: "one" }, time: { created: 1_000, completed: 2_500 } },
+    { type: "session.step.ended", created: 2_500 },
+  )
+  assert.deepEqual(result, { ok: true, reason: "passive-success", latencyMs: 1_500, source: "passive" })
+})
+
+test("passive failure keeps the error category but drops raw provider text", () => {
+  const result = passiveResult(
+    { model: { providerID: "acme", id: "one" }, time: { created: 1_000, completed: 2_000 } },
+    {
+      type: "session.step.failed",
+      created: 2_000,
+      data: { error: { type: "provider.rate-limit", status: 429, message: "secret account detail", retryAfterMs: 60_000 } },
+    },
+  )
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, "status-429")
+  assert.equal(result.retryAfterMs, 60_000)
+  assert.equal(result.detail, null)
+  assert.ok(!JSON.stringify(result).includes("secret account"))
+})
+
+test("passive events without a model are ignored", () => {
+  assert.equal(passiveResult({}, { type: "session.step.ended" }), undefined)
+  assert.equal(passiveKey({}), null)
+})
+
+test("a non-provider passive failure stays inconclusive", () => {
+  const result = passiveResult(
+    { model: { providerID: "acme", id: "one" }, time: { created: 1_000, completed: 2_000 } },
+    { type: "session.step.failed", created: 2_000, data: { error: { status: 400, message: "maximum context length exceeded" } } },
+  )
+  assert.equal(result.ok, undefined)
+  assert.equal(result.reason, "passive-inconclusive")
 })

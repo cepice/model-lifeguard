@@ -1,6 +1,6 @@
 {
   "name": "model-lifeguard",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Know which LLM models are alive, free and cheapest — then keep your agent running when one dies.",
   "type": "module",
   "bin": {
@@ -14,6 +14,7 @@
     "bin",
     "src",
     "server",
+    "integrations",
     "SKILL.md",
     "README.md",
     "ROADMAP.md"

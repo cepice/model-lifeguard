@@ -114,6 +114,7 @@ export function appendObservation(entry, result, at = new Date().toISOString()) 
     ok: result.ok,
     reason: result.reason ?? null,
     at,
+    ...(result.source ? { source: result.source } : {}),
     ...(Number.isFinite(result.latencyMs) ? { latencyMs: Math.max(0, Math.round(result.latencyMs)) } : {}),
   }]
   return { ...entry, observations: observations.slice(-MAX_OBSERVATIONS) }

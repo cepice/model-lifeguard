@@ -410,6 +410,24 @@ Set `LIFEGUARD_AGGREGATOR_TOKEN` to require a bearer token and
 limited to 256 KiB, feeds to 1,000 models, and the server applies a per-IP rate
 limit. See `server/README.md` for deployment details.
 
+## Passive health from real sessions
+
+`integrations/opencode` is an optional OpenCode plugin that records real step
+outcomes into `health-opencode.json`:
+
+```jsonc
+{
+  "plugins": ["./integrations/opencode"]
+}
+```
+
+It listens to `session.step.ended` and `session.step.failed`, keeps only model,
+outcome, latency and error category, and discards raw provider text. Synthetic
+`lifeguard probe` sessions are ignored so results are not counted twice. Writes
+are serialized and each assistant message is recorded once per process.
+
+See `integrations/opencode/README.md`.
+
 ## GitHub Action
 
 The repository includes a composite action at `action.yml`:
