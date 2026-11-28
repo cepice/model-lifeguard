@@ -1,0 +1,79 @@
+// The health file: what was alive at the last probe.
+//
+// This is the piece that makes a fallback chain honest. Without it a chain keeps
+// offering models that have quietly expired, and every turn pays for a failed
+// request before moving on.
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { homedir } from "node:os"
+
+export function defaultPath(harness) {
+  const base = process.env.LIFEGUARD_HOME ?? join(homedir(), ".model-lifeguard")
+  return join(base, harness ? `health-${harness}.json` : "health.json")
+}
+
+export function emptyHealth(harness) {
+  return { version: 1, harness: harness ?? null, checkedAt: null, models: {} }
+}
+
+export function load(path) {
+  if (!existsSync(path)) return emptyHealth()
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8"))
+    return {
+      version: raw?.version ?? 1,
+      harness: raw?.harness ?? null,
+      checkedAt: raw?.checkedAt ?? null,
+      models: raw?.models ?? {},
+    }
+  } catch (error) {
+    throw new Error(`could not read ${path}: ${error.message}`)
+  }
+}
+
+export function save(path, health) {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, JSON.stringify(health, null, 2))
+}
+
+/**
+ * Record one result. `ok: undefined` means the test was inconclusive, and the
+ * previous verdict is kept — otherwise one timeout would disable a good model.
+ */
+export function record(health, key, result) {
+  if (result.ok === undefined) return health
+  health.models[key] = {
+    ok: result.ok,
+    reason: result.reason ?? null,
+    detail: result.detail ?? null,
+    checkedAt: new Date().toISOString(),
+  }
+  return health
+}
+
+export function isDead(health, key, maxAgeMs = 21 * 24 * 60 * 60_000) {
+  const entry = health?.models?.[key]
+  if (!entry || entry.ok !== false) return false
+  const at = Date.parse(entry.checkedAt ?? "")
+  if (!Number.isFinite(at)) return true
+  return Date.now() - at <= maxAgeMs
+}
+
+export function stale(health, maxAgeMs = 21 * 24 * 60 * 60_000) {
+  const at = Date.parse(health?.checkedAt ?? "")
+  if (!Number.isFinite(at)) return true
+  return Date.now() - at > maxAgeMs
+}
+
+export function summary(health) {
+  const entries = Object.entries(health?.models ?? {})
+  const alive = entries.filter(([, e]) => e?.ok === true)
+  const dead = entries.filter(([, e]) => e?.ok === false)
+  return {
+    checkedAt: health?.checkedAt ?? null,
+    total: entries.length,
+    alive: alive.map(([key]) => key),
+    dead: dead.map(([key, e]) => ({ key, reason: e.reason, checkedAt: e.checkedAt })),
+  }
+}

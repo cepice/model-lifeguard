@@ -1,0 +1,101 @@
+---
+name: model-lifeguard
+description: Check which LLM models are alive, free and cheapest, and keep an agent running when a model dies. Use when a model hits a rate limit, quota or credit error; when a fallback chain needs refreshing; when asked which models are free or cheapest right now; or when setting up a recurring check that free promo models are still active.
+---
+
+# model-lifeguard
+
+Two questions this answers, both of which rot over time:
+
+1. **Which models actually work right now?** Free tiers expire, promo models
+   vanish. A chain written last month is partly dead.
+2. **Is something newer or cheaper available?** You will not notice on your own.
+
+## When to reach for it
+
+- A model returned 429, "quota exceeded", "no credit", or "model not found".
+- A fallback chain keeps wasting requests on models that never answer.
+- The user asks which models are free, or cheapest, right now.
+- A recurring check is wanted: "are those free promo models still active?"
+
+## Commands
+
+```bash
+lifeguard probe                 # test free models, write the health file
+lifeguard probe --paid          # include paid models
+lifeguard probe --harness codex # test through a specific harness
+lifeguard discover              # what is newer or cheaper than the chain
+lifeguard status                # what was dead last time
+lifeguard harnesses             # which harnesses are installed
+```
+
+If `lifeguard` is not installed, run it with `npx model-lifeguard <command>`.
+
+## Reading the result
+
+`probe` prints one line per model and writes `~/.model-lifeguard/health-<harness>.json`.
+
+- `OK` — answered.
+- `DEAD` — the provider refused: status 401/402/403/404/429/5xx, quota, rate
+  limit, timeout, or the model is gone.
+- `SKIP` — inconclusive. A harness crash or an unreadable response is not
+  evidence, so the previous verdict is kept. Never treat `SKIP` as dead.
+
+## Feeding it into a fallback chain
+
+The health file is plain JSON and any plugin can read it:
+
+```js
+const health = JSON.parse(readFileSync(healthPath, "utf8"))
+const dead = new Set(
+  Object.entries(health.models).filter(([, e]) => e.ok === false).map(([key]) => key),
+)
+if (dead.has(candidate)) continue
+```
+
+Skipping a dead model before sending a request is the whole value: it costs
+nothing, whereas discovering it dead costs a round trip every turn.
+
+## The probe lock
+
+While `probe` runs it holds `~/.model-lifeguard/probe.lock`. A cooperating
+fallback plugin must stand down during that time, otherwise it switches the probe
+session away and every verdict becomes "switched-away".
+
+```js
+const probing = () => existsSync(join(homedir(), ".model-lifeguard", "probe.lock"))
+```
+
+Check it at the top of the retry handler and return early when it exists. The lock
+is cleared automatically if older than 30 minutes.
+
+## Discover
+
+`discover` compares the catalog (models.dev, 300+ providers) against a chain and
+reports three things:
+
+- **cheaper** — paid models below the chain's cheapest output price
+- **free** — free models not in the chain
+- **newer** — released within `--days` (default 90)
+
+It never edits configuration. Report the findings and let the user decide, because
+changing which model spends money is their call, not a script's.
+
+By default it only considers providers already in the chain, so it does not list
+hundreds of models behind credentials nobody has.
+
+## Scheduling
+
+Free tiers change weekly, prices monthly:
+
+```cron
+0 4 * * 1   lifeguard probe    >> ~/.model-lifeguard/probe.log 2>&1
+0 5 1 * *   lifeguard discover >> ~/.model-lifeguard/discover.log 2>&1
+```
+
+## Limits to state plainly
+
+- It measures **liveness**, not quality. A model that answers badly is alive.
+- Probing many models at once trips free-tier limits and produces false deaths.
+  Keep concurrency at 2–4.
+- Prices come from models.dev and can lag the provider's own page.

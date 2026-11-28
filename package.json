@@ -1,0 +1,39 @@
+{
+  "name": "model-lifeguard",
+  "version": "0.1.0",
+  "description": "Know which LLM models are alive, free and cheapest — then keep your agent running when one dies.",
+  "type": "module",
+  "bin": {
+    "lifeguard": "./bin/lifeguard.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "SKILL.md",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/lifeguard.test.mjs",
+    "probe": "node bin/lifeguard.mjs probe",
+    "discover": "node bin/lifeguard.mjs discover",
+    "status": "node bin/lifeguard.mjs status"
+  },
+  "keywords": [
+    "llm",
+    "fallback",
+    "models",
+    "free-tier",
+    "rate-limit",
+    "opencode",
+    "codex",
+    "claude-code",
+    "agent"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

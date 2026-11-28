@@ -1,0 +1,6 @@
+node_modules/
+*.log
+.model-lifeguard/
+health*.json
+discover*.json
+probe.lock
