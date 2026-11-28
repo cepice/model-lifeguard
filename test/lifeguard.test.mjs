@@ -18,6 +18,8 @@ import { formatDriftNotification, formatHealthNotification, sendNtfy, sendWebhoo
 import { buildFeed, defaultFeedConfig, feedSummary, loadFeedConfig, mergeFeed, publishFeed, reasonCategory, sanitizeFeedPayload, saveFeedConfig } from "../src/feed.mjs"
 import { createAggregator } from "../server/aggregator.mjs"
 import { passiveKey, passiveResult } from "../src/passive.mjs"
+import { addAccount, defaultAccountConfig, listAccounts, loadAccountConfig, recordAccountStatus, removeAccount, saveAccountConfig, selectAccount } from "../src/accounts.mjs"
+import { fetchGenericQuota, fetchOpenRouterQuota, normalizeQuota } from "../src/provider-quota.mjs"
 import { createServer } from "node:http"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -790,4 +792,74 @@ test("a non-provider passive failure stays inconclusive", () => {
   )
   assert.equal(result.ok, undefined)
   assert.equal(result.reason, "passive-inconclusive")
+})
+
+test("account config stores env names, never key values", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-accounts-"))
+  const path = join(dir, "accounts.json")
+  try {
+    let config = loadAccountConfig(path)
+    config = addAccount(config, "openrouter", { id: "main", env: "OPENROUTER_API_KEY" }, path)
+    const text = JSON.stringify(config)
+    assert.ok(text.includes("OPENROUTER_API_KEY"))
+    assert.ok(!text.includes("sk-or-"))
+    const removed = removeAccount(config, "openrouter", "main", path)
+    assert.deepEqual(removed.providers, {})
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("account selection rotates and skips missing, cooling and empty accounts", () => {
+  const config = {
+    providers: {
+      openrouter: [
+        { id: "a", env: "KEY_A" },
+        { id: "b", env: "KEY_B" },
+        { id: "c", env: "KEY_C" },
+      ],
+    },
+  }
+  const state = { providers: { openrouter: { cursor: 0, accounts: {
+    b: { cooldownUntil: new Date(Date.now() + 60_000).toISOString() },
+    c: { remaining: 0 },
+  } } } }
+  const env = { KEY_A: "secret-a", KEY_B: "secret-b", KEY_C: "secret-c" }
+  const first = selectAccount(config, state, "openrouter", { env })
+  assert.equal(first.account.id, "a")
+  assert.equal(first.key, "secret-a")
+  assert.equal(selectAccount(config, state, "openrouter", { env }).account.id, "a")
+})
+
+test("account status records quota and cooldown", () => {
+  const state = { providers: {} }
+  recordAccountStatus(state, "openrouter", "main", { ok: true, remaining: 12.5, used: 2.5, limit: 15 })
+  assert.equal(state.providers.openrouter.accounts.main.remaining, 12.5)
+  recordAccountStatus(state, "openrouter", "main", { ok: false, reason: "status-429", cooldownUntil: "2026-11-29T11:00:00.000Z" })
+  assert.equal(state.providers.openrouter.accounts.main.cooldownUntil, "2026-11-29T11:00:00.000Z")
+})
+
+test("OpenRouter quota response is normalized", async () => {
+  const result = await fetchOpenRouterQuota("secret", {
+    fetchImpl: async (_url, options) => {
+      assert.equal(options.headers.Authorization, "Bearer secret")
+      return { ok: true, json: async () => ({ data: { credits: { total_credits: 20, total_usage: 7.5 } } }) }
+    },
+  })
+  assert.deepEqual(result, { ok: true, remaining: 12.5, used: 7.5, limit: 20, resetAt: null, retryAfterMs: null })
+})
+
+test("generic quota endpoint supports remaining and reset fields", async () => {
+  const result = await fetchGenericQuota({
+    endpoint: "https://example.com/usage",
+    key: "secret",
+    fetchImpl: async () => ({ ok: true, json: async () => ({ remaining: 5, resetAt: "2026-11-29T12:00:00.000Z" }) }),
+  })
+  assert.equal(result.remaining, 5)
+  assert.equal(result.resetAt, "2026-11-29T12:00:00.000Z")
+})
+
+test("quota normalization computes remaining from limit and usage", () => {
+  assert.equal(normalizeQuota({ limit: 10, used: 3 }).remaining, 7)
+  assert.equal(normalizeQuota({ remaining: 0 }).remaining, 0)
 })

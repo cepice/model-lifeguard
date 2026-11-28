@@ -19,6 +19,8 @@ import { formatCountdown } from "../src/quota.mjs"
 import { startMcpServer } from "../src/mcp.mjs"
 import { formatDriftNotification, formatHealthNotification, sendNotification } from "../src/notify.mjs"
 import { buildFeed, defaultFeedConfig, feedEnabled, feedSummary, loadFeedConfig, publishFeed, saveFeedConfig, writeFeed } from "../src/feed.mjs"
+import { addAccount, listAccounts, loadAccountConfig, loadAccountState, recordAccountStatus, removeAccount, saveAccountState, selectAccount } from "../src/accounts.mjs"
+import { fetchProviderQuota } from "../src/provider-quota.mjs"
 
 const USAGE = `model-lifeguard — know what is alive, free and cheapest
 
@@ -33,6 +35,7 @@ Usage:
   lifeguard shadow    [--harness <id>] [--chain a/b,c/d] [--from a/b] [--probe] [--json]
   lifeguard notify    [--health|--drift] [--provider desktop|ntfy|webhook] [--dry-run]
   lifeguard feed      [--enable|--disable|--preview|--publish] [--output path] [--url url]
+  lifeguard account   [list|add|remove|status|next] [--provider p] [--id x] [--env VAR]
   lifeguard mcp       start an MCP server over stdio
   lifeguard harnesses
   lifeguard chain     [--harness <id>]
@@ -68,6 +71,10 @@ Options:
   --publish        feed: publish the sanitized payload (requires --enable first)
   --output path    feed: write the payload to a file instead of POSTing
   --region eu      feed: optional coarse region label (never inferred)
+  --provider p     account: provider ID
+  --id x           account: local account label
+  --env VAR        account: environment variable holding the API key
+  --endpoint url   account: custom quota endpoint for generic providers
   --json           machine-readable output
   --concurrency n  models tested at once (default 4)
 `
@@ -565,6 +572,83 @@ async function commandNotify(args) {
   if (!result.ok) process.exitCode = 1
 }
 
+async function commandAccount(args) {
+  const subcommand = args._[1] ?? "list"
+  let config = loadAccountConfig()
+
+  if (subcommand === "add") {
+    config = addAccount(config, args.provider, {
+      id: args.id,
+      env: args.env,
+      endpoint: typeof args.endpoint === "string" ? args.endpoint : undefined,
+    })
+    if (args.json) console.log(JSON.stringify(listAccounts(config), null, 2))
+    else console.log(`account added: ${args.provider}/${args.id} (env ${args.env})`)
+    return
+  }
+
+  if (subcommand === "remove") {
+    config = removeAccount(config, args.provider, args.id)
+    if (args.json) console.log(JSON.stringify(listAccounts(config), null, 2))
+    else console.log(`account removed: ${args.provider}/${args.id}`)
+    return
+  }
+
+  if (subcommand === "list") {
+    const accounts = listAccounts(config).filter((entry) => !args.provider || entry.providerID === args.provider)
+    if (args.json) console.log(JSON.stringify(accounts, null, 2))
+    else if (!accounts.length) console.log("no accounts configured")
+    else for (const entry of accounts) console.log(`${entry.providerID}/${entry.id}  env=${entry.env}  key=${entry.configured ? "present" : "missing"}`)
+    return
+  }
+
+  if (subcommand === "next") {
+    if (typeof args.provider !== "string") fail("account next needs --provider")
+    const state = loadAccountState()
+    const selected = selectAccount(config, state, args.provider)
+    saveAccountState(state)
+    if (args.json) console.log(JSON.stringify({ provider: args.provider, account: selected?.account.id ?? null }, null, 2))
+    else console.log(selected ? `next account: ${selected.account.id}` : "no usable account")
+    return
+  }
+
+  if (subcommand === "status") {
+    const state = loadAccountState()
+    const accounts = listAccounts(config).filter((entry) => !args.provider || entry.providerID === args.provider)
+    const results = []
+    for (const entry of accounts) {
+      let status
+      if (!entry.configured) {
+        status = { ok: false, reason: "missing-key" }
+      } else {
+        try {
+          status = await fetchProviderQuota(entry.providerID, {
+            key: process.env[entry.env],
+            endpoint: entry.endpoint,
+          })
+        } catch (error) {
+          status = { ok: false, reason: `fetch-error:${String(error).slice(0, 60)}` }
+        }
+      }
+      if (!status.ok && /status-(429|401|402|403)/.test(status.reason ?? "")) {
+        status.cooldownUntil = new Date(Date.now() + (status.reason === "status-429" ? 5 * 60_000 : 30 * 60_000)).toISOString()
+      }
+      recordAccountStatus(state, entry.providerID, entry.id, status)
+      results.push({ providerID: entry.providerID, id: entry.id, ...status })
+    }
+    saveAccountState(state)
+    if (args.json) console.log(JSON.stringify(results, null, 2))
+    else if (!results.length) console.log("no accounts configured")
+    else for (const result of results) {
+      const quota = result.ok ? `remaining=${result.remaining ?? "unknown"}` : result.reason
+      console.log(`${result.providerID}/${result.id}: ${quota}`)
+    }
+    return
+  }
+
+  fail(`unknown account command: ${subcommand}`)
+}
+
 async function commandFeed(args) {
   let config = loadFeedConfig()
   if (typeof args.region === "string") config = saveFeedConfig({ ...config, region: args.region })
@@ -647,6 +731,8 @@ try {
     await commandNotify(args)
   } else if (command === "feed") {
     await commandFeed(args)
+  } else if (command === "account") {
+    await commandAccount(args)
   } else if (command === "mcp") {
     startMcpServer()
   } else if (command === "harnesses") {

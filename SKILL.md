@@ -33,6 +33,7 @@ lifeguard drift                 # did the model catalog change?
 lifeguard shadow                # predict the next fallback, change nothing
 lifeguard notify --health       # desktop/ntfy/webhook notification
 lifeguard feed --preview         # inspect the opt-in community payload
+lifeguard account status         # quota and account-pool health
 lifeguard mcp                   # expose diagnostics over MCP stdio
 lifeguard harnesses             # which harnesses are installed
 ```
@@ -130,6 +131,10 @@ answers, keys, session IDs, project names and raw errors are stripped in code.
 The optional `integrations/opencode` plugin records passive health from real
 session steps into the same health file. It ignores synthetic probe sessions and
 never stores prompt or response text.
+
+`lifeguard account` manages environment-backed provider accounts. It can read
+OpenRouter credits or a generic quota endpoint, store cooldowns and select the
+next usable account. Never print or persist the key itself.
 
 The repository also ships a composite GitHub Action and a weekly report
 workflow. Hosted runners can run catalog-only checks; probing a real harness

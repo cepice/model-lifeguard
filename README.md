@@ -428,12 +428,39 @@ are serialized and each assistant message is recorded once per process.
 
 See `integrations/opencode/README.md`.
 
+## Quota API and account pools
+
+API keys stay in environment variables. `accounts.json` stores only local labels
+and variable names, never key values.
+
+```bash
+lifeguard account add --provider openrouter --id main --env OPENROUTER_API_KEY
+lifeguard account add --provider openrouter --id backup --env OPENROUTER_API_KEY_2
+lifeguard account list
+lifeguard account status --provider openrouter
+lifeguard account next --provider openrouter
+```
+
+`status` reads OpenRouter's credits endpoint and stores remaining quota, reset
+information and cooldowns in `account-state.json`. A generic provider can use a
+custom quota endpoint:
+
+```bash
+lifeguard account add --provider my-gateway --id main --env MY_GATEWAY_KEY \
+  --endpoint https://gateway.example.com/usage
+```
+
+`next` performs round-robin selection and skips accounts with missing keys,
+active cooldowns or zero remaining quota. It prints only the account label, never
+the key. This gives a fallback layer a usable account before it has to change the
+model.
+
 ## GitHub Action
 
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v0.5.0
+- uses: cepice/model-lifeguard@v0.8.0
   with:
     command: doctor
     args: "--json"

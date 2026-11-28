@@ -1,6 +1,6 @@
 {
   "name": "model-lifeguard",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Know which LLM models are alive, free and cheapest — then keep your agent running when one dies.",
   "type": "module",
   "bin": {
@@ -32,6 +32,7 @@
     "shadow": "node bin/lifeguard.mjs shadow",
     "notify": "node bin/lifeguard.mjs notify",
     "feed": "node bin/lifeguard.mjs feed",
+    "account": "node bin/lifeguard.mjs account",
     "serve": "node server/index.mjs",
     "mcp": "node bin/lifeguard.mjs mcp"
   },
