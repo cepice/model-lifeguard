@@ -15,6 +15,10 @@ import { compareSnapshots, makeSnapshot } from "../src/drift.mjs"
 import { shadow } from "../src/shadow.mjs"
 import { handleRequest, TOOLS, RESOURCES, PROMPTS } from "../src/mcp.mjs"
 import { formatDriftNotification, formatHealthNotification, sendNtfy, sendWebhook, sendNotification, sendDesktop } from "../src/notify.mjs"
+import { buildFeed, defaultFeedConfig, feedSummary, loadFeedConfig, publishFeed, reasonCategory, saveFeedConfig } from "../src/feed.mjs"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 test("a 429 is a dead model", () => {
   assert.equal(classifyText("Free usage limit reached", 429).ok, false)
@@ -537,4 +541,111 @@ test("desktop notifications use the platform command and report failures", async
   assert.equal(result.provider, "desktop")
   assert.equal(result.ok, false)
   assert.ok(result.detail.includes("no notifier"))
+})
+
+test("community feed is disabled by default", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-feed-"))
+  try {
+    const path = join(dir, "feed.json")
+    assert.equal(loadFeedConfig(path).enabled, false)
+    const enabled = saveFeedConfig({ enabled: true }, path)
+    assert.equal(enabled.enabled, true)
+    assert.equal(loadFeedConfig(path).enabled, true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("feed strips private fields and keeps only coarse public signals", () => {
+  const health = emptyHealth("opencode")
+  health.checkedAt = "2026-11-28T16:00:00.000Z"
+  health.models["acme/model-one"] = {
+    ok: false,
+    reason: "status-429",
+    detail: "secret account abc@example.com",
+    checkedAt: "2026-11-28T15:59:59.000Z",
+    latencyMs: 2_490,
+    quota: { blockedUntil: "2026-11-28T18:00:00.000Z" },
+    capabilities: { text: true, json: true, tools: null },
+    observations: [
+      { ok: true, at: "2026-11-28T15:00:00.000Z", latencyMs: 100 },
+      { ok: false, at: "2026-11-28T15:30:00.000Z", latencyMs: 200 },
+    ],
+    sessionID: "ses_private",
+    prompt: "private prompt",
+    project: "secret-project",
+  }
+  const payload = buildFeed(health, defaultFeedConfig(), "2026-11-28T16:00:00.000Z")
+  const text = JSON.stringify(payload)
+  const model = payload.models[0]
+  assert.equal(model.providerID, "acme")
+  assert.equal(model.modelID, "model-one")
+  assert.equal(model.reason, "rate_limit")
+  assert.equal(model.checkedAt, "2026-11-28T15:00:00.000Z")
+  assert.equal(model.latencyBucket, "1-3s")
+  assert.equal(model.quotaBlocked, true)
+  assert.equal(model.successRate, 0.5)
+  assert.ok(!text.includes("secret account"))
+  assert.ok(!text.includes("ses_private"))
+  assert.ok(!text.includes("private prompt"))
+  assert.ok(!text.includes("secret-project"))
+  assert.ok(!text.includes("2490"))
+})
+
+test("feed respects max age and capability opt-in", () => {
+  const health = emptyHealth("test")
+  health.models["acme/old"] = { ok: true, checkedAt: "2026-11-20T00:00:00.000Z" }
+  health.models["acme/new"] = {
+    ok: true,
+    checkedAt: "2026-11-28T00:00:00.000Z",
+    capabilities: { text: true, json: false, tools: true },
+  }
+  const payload = buildFeed(
+    health,
+    { ...defaultFeedConfig(), maxAgeHours: 48, includeCapabilities: true },
+    "2026-11-28T12:00:00.000Z",
+  )
+  assert.deepEqual(payload.models.map((model) => model.modelID), ["new"])
+  assert.deepEqual(payload.models[0].capabilities, { text: true, json: false, tools: true })
+})
+
+test("feed reason categories never expose raw provider text", () => {
+  assert.equal(reasonCategory("status-429"), "rate_limit")
+  assert.equal(reasonCategory("quota exceeded"), "quota")
+  assert.equal(reasonCategory("status-401"), "auth")
+  assert.equal(reasonCategory("status-404"), "gone")
+  assert.equal(reasonCategory("status-503"), "server")
+  assert.equal(reasonCategory("provider secret detail"), "error")
+})
+
+test("feed publishing sends only the sanitized JSON payload", async () => {
+  const payload = buildFeed(emptyHealth("test"))
+  let seen
+  const result = await publishFeed(payload, {
+    url: "https://example.com/feed",
+    token: "secret-token",
+    fetchImpl: async (url, options) => {
+      seen = { url, options }
+      return { ok: true, status: 202 }
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(seen.url, "https://example.com/feed")
+  assert.equal(seen.options.headers.Authorization, "Bearer secret-token")
+  assert.deepEqual(JSON.parse(seen.options.body), payload)
+})
+
+test("feed summary counts public model entries", () => {
+  const summary = feedSummary({
+    schema: "model-lifeguard.feed/v1",
+    generatedAt: "2026-11-28T16:00:00.000Z",
+    models: [{ ok: true }, { ok: false }, { ok: true }],
+  })
+  assert.deepEqual(summary, {
+    schema: "model-lifeguard.feed/v1",
+    generatedAt: "2026-11-28T16:00:00.000Z",
+    models: 3,
+    alive: 2,
+    dead: 1,
+  })
 })

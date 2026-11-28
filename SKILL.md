@@ -1,6 +1,6 @@
 ---
 name: model-lifeguard
-description: Check which LLM models are alive, capable, reliable and cheapest; lint a fallback chain; explain why a session switched models; monitor quota resets and catalog drift; expose diagnostics to agents over MCP or send notifications. Use when a model hits a rate limit, quota or credit error; when a fallback chain needs refreshing or debugging; when asked which models are free or cheapest right now; or when setting up recurring checks.
+description: Check which LLM models are alive, capable, reliable and cheapest; lint a fallback chain; explain why a session switched models; monitor quota resets and catalog drift; expose diagnostics to agents over MCP or send notifications; optionally publish a privacy-safe community health feed. Use when a model hits a rate limit, quota or credit error; when a fallback chain needs refreshing or debugging; when asked which models are free or cheapest right now; or when setting up recurring checks.
 ---
 
 # model-lifeguard
@@ -32,6 +32,7 @@ lifeguard explain               # why did this session switch models?
 lifeguard drift                 # did the model catalog change?
 lifeguard shadow                # predict the next fallback, change nothing
 lifeguard notify --health       # desktop/ntfy/webhook notification
+lifeguard feed --preview         # inspect the opt-in community payload
 lifeguard mcp                   # expose diagnostics over MCP stdio
 lifeguard harnesses             # which harnesses are installed
 ```
@@ -119,6 +120,12 @@ cannot spend money.
 `lifeguard notify --health` or `--drift` sends a summary through `desktop`,
 `ntfy` or `webhook`. Use `--dry-run` first. Webhook URLs and ntfy topics are
 secrets and must not be printed.
+
+The community health feed is disabled by default. `feed --enable` opts in,
+`feed --preview` shows the sanitized payload, and `feed --publish` is the only
+step that shares it. Never enable or publish it without explicit user consent.
+The payload contains public model IDs and coarse health signals only; prompts,
+answers, keys, session IDs, project names and raw errors are stripped in code.
 
 The repository also ships a composite GitHub Action and a weekly report
 workflow. Hosted runners can run catalog-only checks; probing a real harness

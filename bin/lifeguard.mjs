@@ -18,6 +18,7 @@ import { shadow, formatShadow } from "../src/shadow.mjs"
 import { formatCountdown } from "../src/quota.mjs"
 import { startMcpServer } from "../src/mcp.mjs"
 import { formatDriftNotification, formatHealthNotification, sendNotification } from "../src/notify.mjs"
+import { buildFeed, defaultFeedConfig, feedEnabled, feedSummary, loadFeedConfig, publishFeed, saveFeedConfig, writeFeed } from "../src/feed.mjs"
 
 const USAGE = `model-lifeguard — know what is alive, free and cheapest
 
@@ -31,6 +32,7 @@ Usage:
   lifeguard drift     [--providers a,b] [--save] [--threshold n] [--json]
   lifeguard shadow    [--harness <id>] [--chain a/b,c/d] [--from a/b] [--probe] [--json]
   lifeguard notify    [--health|--drift] [--provider desktop|ntfy|webhook] [--dry-run]
+  lifeguard feed      [--enable|--disable|--preview|--publish] [--output path] [--url url]
   lifeguard mcp       start an MCP server over stdio
   lifeguard harnesses
   lifeguard chain     [--harness <id>]
@@ -60,6 +62,11 @@ Options:
   --health         notify: build message from the health file
   --drift          notify: build message from a fresh drift check
   --dry-run        notify: show payload without sending
+  --enable         feed: opt in to community health sharing
+  --disable        feed: opt out and stop future publishing
+  --preview        feed: build and show the sanitized payload
+  --publish        feed: publish the sanitized payload (requires --enable first)
+  --output path    feed: write the payload to a file instead of POSTing
   --json           machine-readable output
   --concurrency n  models tested at once (default 4)
 `
@@ -557,6 +564,61 @@ async function commandNotify(args) {
   if (!result.ok) process.exitCode = 1
 }
 
+async function commandFeed(args) {
+  let config = loadFeedConfig()
+  if (args.enable === true) config = saveFeedConfig({ ...config, enabled: true })
+  if (args.disable === true) config = saveFeedConfig({ ...config, enabled: false })
+
+  if (args.enable === true || args.disable === true) {
+    const state = config.enabled ? "enabled" : "disabled"
+    if (args.json) console.log(JSON.stringify(config, null, 2))
+    else console.log(`community health feed: ${state}`)
+    if (!args.preview && !args.publish) return
+  }
+
+  if (!args.preview && !args.publish) {
+    if (args.json) console.log(JSON.stringify(config, null, 2))
+    else {
+      console.log(`community health feed: ${config.enabled ? "enabled" : "disabled"}`)
+      console.log("Disabled by default. Use --enable to opt in, --preview to inspect, --publish to share.")
+    }
+    return
+  }
+
+  const adapter = args.harness ? get(args.harness) : detect()[0]
+  const health = load(defaultPath(adapter?.id))
+  const payload = buildFeed(health, config)
+  const summary = feedSummary(payload)
+  const output = typeof args.output === "string" ? args.output : undefined
+  let written
+  let published
+
+  if (args.publish === true && !config.enabled) {
+    fail("community feed is disabled. Run `lifeguard feed --enable` first.")
+  }
+
+  if (output) written = writeFeed(payload, output)
+  else if (args.publish === true) {
+    const url = typeof args.url === "string" ? args.url : process.env.LIFEGUARD_FEED_URL
+    if (!url) fail("feed publishing needs --url, --output or LIFEGUARD_FEED_URL")
+    published = await publishFeed(payload, {
+      url,
+      token: process.env.LIFEGUARD_FEED_TOKEN,
+    })
+    if (!published.ok) process.exitCode = 1
+  }
+
+  if (args.json) {
+    console.log(JSON.stringify({ config, summary, ...(args.preview ? { payload } : {}), written, published }, null, 2))
+  } else {
+    console.log(`feed: ${summary.models} model(s), ${summary.alive} alive, ${summary.dead} dead`)
+    if (args.preview) console.log(JSON.stringify(payload, null, 2))
+    if (written) console.log(`written: ${written}`)
+    if (published) console.log(`publish: ${published.ok ? "sent" : "failed"} (HTTP ${published.status})`)
+    if (!args.preview && !written && !published) console.log("preview only; nothing sent")
+  }
+}
+
 const args = parseArgs(process.argv.slice(2))
 const command = args._[0] ?? "status"
 
@@ -581,6 +643,8 @@ try {
     await commandShadow(args)
   } else if (command === "notify") {
     await commandNotify(args)
+  } else if (command === "feed") {
+    await commandFeed(args)
   } else if (command === "mcp") {
     startMcpServer()
   } else if (command === "harnesses") {

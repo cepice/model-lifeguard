@@ -1,0 +1,39 @@
+name: Optional community health feed
+
+on:
+  schedule:
+    # Daily 05:00 UTC
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    # Opt-in twice: repository variable enables the workflow, a secret supplies
+    # the destination. No feed is produced when either is absent.
+    if: ${{ vars.LIFEGUARD_FEED_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      LIFEGUARD_FEED_URL: ${{ secrets.LIFEGUARD_FEED_URL }}
+      LIFEGUARD_FEED_TOKEN: ${{ secrets.LIFEGUARD_FEED_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install
+        run: npm install --no-package-lock --ignore-scripts
+      - name: Opt in for this run
+        run: node bin/lifeguard.mjs feed --enable
+      - name: Build sanitized artifact
+        run: node bin/lifeguard.mjs feed --preview --output health-feed.json --json
+      - name: Publish
+        run: node bin/lifeguard.mjs feed --publish
+      - name: Upload sanitized feed
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-lifeguard-feed
+          path: health-feed.json
+          retention-days: 7

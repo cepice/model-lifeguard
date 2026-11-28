@@ -326,12 +326,75 @@ A cron can send a weekly summary:
 0 4 * * 1   lifeguard probe && lifeguard notify --health --provider ntfy --topic my-private-topic
 ```
 
+## Opt-in community health feed
+
+The feed is **disabled by default** and publishing is a separate, explicit step.
+
+```bash
+lifeguard feed                 # show enabled/disabled
+lifeguard feed --enable        # opt in
+lifeguard feed --preview       # inspect exactly what would be shared
+lifeguard feed --publish --url https://example.com/feed
+lifeguard feed --disable       # opt out
+```
+
+For a file instead of HTTP:
+
+```bash
+lifeguard feed --publish --output health-feed.json
+```
+
+The payload uses the portable schema `model-lifeguard.feed/v1`:
+
+```json
+{
+  "schema": "model-lifeguard.feed/v1",
+  "generatedAt": "2026-11-28T22:50:42.729Z",
+  "models": [
+    {
+      "providerID": "opencode",
+      "modelID": "hy4-flash-free",
+      "harness": "opencode",
+      "ok": false,
+      "reason": "rate_limit",
+      "checkedAt": "2026-11-28T22:00:00.000Z",
+      "samples": 3,
+      "successRate": 0.333,
+      "quotaBlocked": true,
+      "latencyBucket": "1-3s"
+    }
+  ]
+}
+```
+
+Privacy rules are enforced in code, not just documented:
+
+- no prompts, answers or raw provider error bodies
+- no API keys, account IDs, session IDs, project names or filesystem paths
+- timestamps rounded to the hour
+- latency reduced to a bucket (`lt-1s`, `1-3s`, `3-10s`, `gte-10s`)
+- reasons reduced to categories (`rate_limit`, `quota`, `auth`, `gone`, `server`, `timeout`, `error`)
+- old observations dropped after 48 hours by default
+- capabilities excluded unless explicitly enabled in `feed.json`
+
+The endpoint and token are supplied at publish time and never printed:
+
+```bash
+export LIFEGUARD_FEED_URL="https://example.com/feed"
+export LIFEGUARD_FEED_TOKEN="optional-bearer-token"
+lifeguard feed --publish
+```
+
+The repository includes an optional `feed.yml` workflow. It runs only when the
+repository variable `LIFEGUARD_FEED_ENABLED` is `true`; the destination is read
+from the `LIFEGUARD_FEED_URL` secret. No secret means no feed job.
+
 ## GitHub Action
 
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v0.4.0
+- uses: cepice/model-lifeguard@v0.5.0
   with:
     command: doctor
     args: "--json"
