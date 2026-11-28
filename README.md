@@ -455,12 +455,47 @@ active cooldowns or zero remaining quota. It prints only the account label, neve
 the key. This gives a fallback layer a usable account before it has to change the
 model.
 
+## Deterministic quality benchmarks
+
+Liveness is not quality. `bench` runs small, repeatable packs and stores the
+result under `benchmarks` in the health file.
+
+```bash
+lifeguard bench --model opencode-go/hungerg-free --pack basic
+lifeguard bench --model opencode-go/hungerg-free --pack reasoning
+lifeguard bench --model opencode-go/hungerg-free --pack agent
+lifeguard bench --model provider/paid-model --pack basic --allow-paid
+```
+
+| Pack | Checks |
+| --- | --- |
+| `basic` | exact instruction, structured JSON |
+| `reasoning` | basic + arithmetic, sequence, negation |
+| `agent` | basic + a real tool call |
+
+```
+benchmark opencode-go/hungerg-free (basic) through opencode
+  PASS text
+  PASS json
+score: 100/100 (3/3)
+```
+
+Rules:
+
+- paid models require `--allow-paid`
+- generated code is **never executed**
+- no user data is sent
+- a low score does not mark a live model dead; liveness and quality stay separate
+- tool checks may be `SKIP` when the harness needs interactive permission
+
+These are capability checks, not a claim about general model quality.
+
 ## GitHub Action
 
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v0.8.0
+- uses: cepice/model-lifeguard@v0.9.0
   with:
     command: doctor
     args: "--json"

@@ -21,6 +21,7 @@ import { formatDriftNotification, formatHealthNotification, sendNotification } f
 import { buildFeed, defaultFeedConfig, feedEnabled, feedSummary, loadFeedConfig, publishFeed, saveFeedConfig, writeFeed } from "../src/feed.mjs"
 import { addAccount, listAccounts, loadAccountConfig, loadAccountState, recordAccountStatus, removeAccount, saveAccountState, selectAccount } from "../src/accounts.mjs"
 import { fetchProviderQuota } from "../src/provider-quota.mjs"
+import { packNames, runBenchmark, PACKS } from "../src/benchmark.mjs"
 
 const USAGE = `model-lifeguard — know what is alive, free and cheapest
 
@@ -30,6 +31,7 @@ Usage:
   lifeguard status    [--harness <id>] [--json]
   lifeguard doctor    [--harness <id>] [--max-attempts n] [--min-context n] [--json]
   lifeguard canary    [--harness <id>] --model <a/b> [--suite basic|agent] [--json]
+  lifeguard bench     [--harness <id>] --model <a/b> [--pack basic|reasoning|agent] [--allow-paid]
   lifeguard explain   [session-id] [--harness opencode] [--json]
   lifeguard drift     [--providers a,b] [--save] [--threshold n] [--json]
   lifeguard shadow    [--harness <id>] [--chain a/b,c/d] [--from a/b] [--probe] [--json]
@@ -50,6 +52,8 @@ Options:
   --limit n        probe only the first n models
   --model a/b      model to canary-test; comma separated for several
   --suite basic    canary suite: basic (text, json) or agent (+ tool call)
+  --pack name      benchmark pack: basic, reasoning or agent
+  --allow-paid     benchmark: permit a paid model to be tested
   --session id     session to explain (default: OPENCODE_SESSION_ID)
   --max-attempts n retry budget used by doctor (default 10)
   --min-context n  minimum context tokens checked by doctor
@@ -418,6 +422,62 @@ async function commandCanary(args) {
   }
 }
 
+async function commandBenchmark(args) {
+  const adapter = pickAdapter(args)
+  const pack = typeof args.pack === "string" ? args.pack : "basic"
+  if (!PACKS[pack]) fail(`unknown pack "${pack}". Known: ${packNames().join(", ")}`)
+  if (typeof args.model !== "string") fail("benchmark needs --model provider/model")
+
+  const key = args.model
+  const slash = key.indexOf("/")
+  const models = flatten(await catalog())
+  const model = models.find((entry) => entry.key === key) ?? {
+    providerID: key.slice(0, slash),
+    id: key.slice(slash + 1),
+    key,
+  }
+  if (!looksFree(model) && args["allow-paid"] !== true) {
+    fail("this is a paid model. Re-run with --allow-paid if you want to spend tokens on the benchmark.")
+  }
+
+  const path = defaultPath(adapter.id)
+  const health = load(path)
+  const useLock = args["no-lock"] !== true
+  if (useLock) {
+    clearIfAbandoned()
+    acquire()
+  }
+
+  try {
+    console.log(`benchmark ${key} (${pack}) through ${adapter.id}`)
+    const report = await runBenchmark({
+      adapter,
+      model,
+      pack,
+      timeoutMs: Number(args.timeout ?? 90_000),
+      onResult: (entry) => {
+        const mark = entry.ok === true ? "PASS" : entry.ok === false ? "FAIL" : "SKIP"
+        console.log(`  ${mark} ${entry.id}${entry.reason ? ` (${entry.reason})` : ""}`)
+      },
+    })
+    if (report.ok || report.reason) {
+      record(health, key, {
+        ok: report.ok,
+        reason: report.ok ? `benchmark:${pack}` : report.reason,
+        detail: null,
+        benchmarks: report,
+      })
+      health.harness = adapter.id
+      health.checkedAt = new Date().toISOString()
+      save(path, health)
+    }
+    console.log(`score: ${report.score}/100 (${report.earned}/${report.possible})`)
+    if (args.json) console.log(JSON.stringify(report, null, 2))
+  } finally {
+    if (useLock) release()
+  }
+}
+
 async function commandExplain(args) {
   const adapter = args.harness ? get(args.harness) : detect()[0]
   if (!adapter?.getSession) {
@@ -721,6 +781,8 @@ try {
     await commandDoctor(args)
   } else if (command === "canary") {
     await commandCanary(args)
+  } else if (command === "bench") {
+    await commandBenchmark(args)
   } else if (command === "explain") {
     await commandExplain(args)
   } else if (command === "drift") {

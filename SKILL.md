@@ -28,6 +28,7 @@ lifeguard discover              # what is newer or cheaper than the chain
 lifeguard status                # latest verdicts plus a reliability ranking
 lifeguard doctor                # lint the chain and suggest concrete fixes
 lifeguard canary --model a/b    # test text, JSON and optionally tool calls
+lifeguard bench --model a/b     # deterministic quality pack (paid needs consent)
 lifeguard explain               # why did this session switch models?
 lifeguard drift                 # did the model catalog change?
 lifeguard shadow                # predict the next fallback, change nothing
@@ -135,6 +136,10 @@ never stores prompt or response text.
 `lifeguard account` manages environment-backed provider accounts. It can read
 OpenRouter credits or a generic quota endpoint, store cooldowns and select the
 next usable account. Never print or persist the key itself.
+
+`lifeguard bench` runs deterministic capability packs. Paid models require
+`--allow-paid`; generated code is never executed and a low score does not make a
+live model "dead".
 
 The repository also ships a composite GitHub Action and a weekly report
 workflow. Hosted runners can run catalog-only checks; probing a real harness

@@ -69,6 +69,7 @@ export function record(health, key, result) {
     ...(result.source ? { source: result.source } : {}),
     ...(Number.isFinite(result.latencyMs) ? { latencyMs: Math.max(0, Math.round(result.latencyMs)) } : {}),
     ...(result.capabilities ? { capabilities: { ...result.capabilities, checkedAt: at } } : {}),
+    ...(result.benchmarks ? { benchmarks: { ...result.benchmarks, checkedAt: at } } : {}),
     ...(quota ? { quota } : { quota: undefined }),
   }
   return health

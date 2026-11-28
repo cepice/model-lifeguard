@@ -20,6 +20,7 @@ import { createAggregator } from "../server/aggregator.mjs"
 import { passiveKey, passiveResult } from "../src/passive.mjs"
 import { addAccount, defaultAccountConfig, listAccounts, loadAccountConfig, recordAccountStatus, removeAccount, saveAccountConfig, selectAccount } from "../src/accounts.mjs"
 import { fetchGenericQuota, fetchOpenRouterQuota, normalizeQuota } from "../src/provider-quota.mjs"
+import { CASES, PACKS, runBenchmark } from "../src/benchmark.mjs"
 import { createServer } from "node:http"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -862,4 +863,59 @@ test("generic quota endpoint supports remaining and reset fields", async () => {
 test("quota normalization computes remaining from limit and usage", () => {
   assert.equal(normalizeQuota({ limit: 10, used: 3 }).remaining, 7)
   assert.equal(normalizeQuota({ remaining: 0 }).remaining, 0)
+})
+
+test("benchmark packs are deterministic and weighted", () => {
+  assert.deepEqual(PACKS.basic, ["text", "json"])
+  assert.deepEqual(PACKS.reasoning, ["text", "json", "arithmetic", "sequence", "negation"])
+  assert.equal(CASES.json.weight, 2)
+  assert.equal(CASES.tools.weight, 3)
+})
+
+test("benchmark gives a perfect score when every case passes", async () => {
+  const adapter = {
+    async test(_model, { prompt }) {
+      if (prompt.includes('"items"')) return { ok: true, text: '{"ok":true,"marker":"LG_BENCH_OK","items":[1,2,3]}', latencyMs: 10 }
+      if (prompt.includes("17 * 23")) return { ok: true, text: "391", latencyMs: 10 }
+      if (prompt.includes("2, 3, 5, 8, 13")) return { ok: true, text: "21", latencyMs: 10 }
+      if (prompt.includes("glip")) return { ok: true, text: "no", latencyMs: 10 }
+      return { ok: true, text: "LG_BENCH_OK", latencyMs: 10 }
+    },
+  }
+  const report = await runBenchmark({ adapter, model: { key: "acme/one" }, pack: "reasoning" })
+  assert.equal(report.ok, true)
+  assert.equal(report.score, 100)
+  assert.equal(report.earned, report.possible)
+})
+
+test("benchmark keeps liveness separate from a low quality score", async () => {
+  const adapter = {
+    async test(_model, { prompt }) {
+      if (prompt.includes('"items"')) return { ok: true, text: "not json", latencyMs: 10 }
+      return { ok: true, text: "LG_BENCH_OK", latencyMs: 10 }
+    },
+  }
+  const report = await runBenchmark({ adapter, model: { key: "acme/one" }, pack: "basic" })
+  assert.equal(report.ok, true)
+  assert.equal(report.score, 33)
+})
+
+test("a provider failure stops a benchmark immediately", async () => {
+  const adapter = { async test() { return { ok: false, reason: "status-429" } } }
+  const report = await runBenchmark({ adapter, model: { key: "acme/one" }, pack: "reasoning" })
+  assert.equal(report.ok, false)
+  assert.equal(report.score, 0)
+  assert.equal(report.cases.length, 1)
+  assert.equal(report.cases[0].providerFailure, true)
+})
+
+test("health stores benchmark results without marking a live model dead", () => {
+  const health = emptyHealth("test")
+  record(health, "acme/one", {
+    ok: true,
+    reason: "benchmark:basic",
+    benchmarks: { pack: "basic", score: 33, earned: 1, possible: 3, cases: [] },
+  })
+  assert.equal(health.models["acme/one"].ok, true)
+  assert.equal(health.models["acme/one"].benchmarks.score, 33)
 })
