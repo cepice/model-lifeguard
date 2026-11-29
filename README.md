@@ -608,7 +608,7 @@ are no write endpoints.
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v1.1.0
+- uses: cepice/model-lifeguard@v1.2.0
   with:
     command: doctor
     args: "--json"
