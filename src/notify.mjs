@@ -6,6 +6,7 @@
 
 import { execFile } from "node:child_process"
 import { formatCountdown } from "./quota.mjs"
+import { assertSecureUrl, fetchWithTimeout } from "./http.mjs"
 
 export function formatHealthNotification(health) {
   const dead = Object.entries(health?.models ?? {})
@@ -91,32 +92,34 @@ export async function sendDesktop({ title, message, spawn = execFile }) {
   })
 }
 
-export async function sendNtfy({ title, message, topic, url, fetchImpl = fetch }) {
+export async function sendNtfy({ title, message, topic, url, fetchImpl = fetch, timeoutMs = 15_000, allowInsecure = false }) {
   const endpoint = url || (topic ? `https://ntfy.sh/${encodeURIComponent(topic)}` : undefined)
   if (!endpoint) throw new Error("ntfy requires --topic or --url")
-  const response = await fetchImpl(endpoint, {
+  assertSecureUrl(endpoint, { allowInsecure })
+  const response = await fetchWithTimeout(endpoint, {
     method: "POST",
     headers: { "Content-Type": "text/plain", Title: String(title) },
     body: String(message),
-  })
+  }, { timeoutMs, fetchImpl })
   return { provider: "ntfy", ok: response.ok, detail: `HTTP ${response.status}` }
 }
 
-export async function sendWebhook({ title, message, level = "info", url, fetchImpl = fetch }) {
+export async function sendWebhook({ title, message, level = "info", url, fetchImpl = fetch, timeoutMs = 15_000, allowInsecure = false }) {
   if (!url) throw new Error("webhook requires --url")
-  const response = await fetchImpl(url, {
+  assertSecureUrl(url, { allowInsecure })
+  const response = await fetchWithTimeout(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ source: "model-lifeguard", title, message, level, at: new Date().toISOString() }),
-  })
+  }, { timeoutMs, fetchImpl })
   return { provider: "webhook", ok: response.ok, detail: `HTTP ${response.status}` }
 }
 
-export async function sendNotification({ provider = "desktop", title, message, level = "info", topic, url, dryRun = false, fetchImpl = fetch, spawn }) {
+export async function sendNotification({ provider = "desktop", title, message, level = "info", topic, url, dryRun = false, fetchImpl = fetch, spawn, timeoutMs = 15_000, allowInsecure = false }) {
   const payload = { title, message, level }
   if (dryRun) return { provider, ok: true, dryRun: true, ...payload }
-  if (provider === "ntfy") return sendNtfy({ title, message, topic, url, fetchImpl })
-  if (provider === "webhook") return sendWebhook({ title, message, level, url, fetchImpl })
+  if (provider === "ntfy") return sendNtfy({ title, message, topic, url, fetchImpl, timeoutMs, allowInsecure })
+  if (provider === "webhook") return sendWebhook({ title, message, level, url, fetchImpl, timeoutMs, allowInsecure })
   if (provider === "desktop") return sendDesktop({ title, message, ...(spawn ? { spawn } : {}) })
   throw new Error(`unknown notification provider: ${provider}`)
 }

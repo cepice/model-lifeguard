@@ -10,6 +10,7 @@ import { homedir } from "node:os"
 import { defaultPath, load, save } from "./health.mjs"
 import { safeID, safeModelKey } from "./keys.mjs"
 import { atomicWrite } from "./fs.mjs"
+import { assertSecureUrl, fetchWithTimeout } from "./http.mjs"
 
 function baseDir() {
   return process.env.LIFEGUARD_HOME ?? join(homedir(), ".model-lifeguard")
@@ -105,21 +106,25 @@ function endpoint(url, harness) {
   return parsed.toString()
 }
 
-export async function pushHealth({ url, token, machineID, harness = "opencode", fetchImpl = fetch } = {}) {
+export async function pushHealth({ url, token, machineID, harness = "opencode", fetchImpl = fetch, timeoutMs = 15_000, allowInsecure = false } = {}) {
   if (!token) throw new Error("sync needs LIFEGUARD_SYNC_TOKEN")
   if (!machineID) throw new Error("sync needs a machine ID; run `lifeguard sync init --machine-id ...`")
+  const target = endpoint(url, harness)
+  assertSecureUrl(target, { allowInsecure })
   const health = load(defaultPath(harness))
-  const response = await fetchImpl(endpoint(url, harness), {
+  const response = await fetchWithTimeout(target, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     body: JSON.stringify({ machineID, harness, health }),
-  })
+  }, { timeoutMs, fetchImpl })
   return { ok: response.ok, status: response.status }
 }
 
-export async function pullHealth({ url, token, harness = "opencode", fetchImpl = fetch } = {}) {
+export async function pullHealth({ url, token, harness = "opencode", fetchImpl = fetch, timeoutMs = 15_000, allowInsecure = false } = {}) {
   if (!token) throw new Error("sync needs LIFEGUARD_SYNC_TOKEN")
-  const response = await fetchImpl(endpoint(url, harness), { headers: { Authorization: `Bearer ${token}` } })
+  const target = endpoint(url, harness)
+  assertSecureUrl(target, { allowInsecure })
+  const response = await fetchWithTimeout(target, { headers: { Authorization: `Bearer ${token}` } }, { timeoutMs, fetchImpl })
   if (!response.ok) return { ok: false, status: response.status }
   const body = await response.json()
   const local = load(defaultPath(harness))

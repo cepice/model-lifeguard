@@ -9,6 +9,7 @@ import { join } from "node:path"
 import { homedir } from "node:os"
 import { quotaState } from "./quota.mjs"
 import { atomicWrite } from "./fs.mjs"
+import { assertSecureUrl, fetchWithTimeout } from "./http.mjs"
 
 const FEED_VERSION = 1
 const SCHEMA = "model-lifeguard.feed/v1"
@@ -227,11 +228,12 @@ function feedKey(model) {
   return `${model.providerID}/${model.modelID}|${model.harness ?? ""}|${model.region ?? ""}`
 }
 
-export async function publishFeed(payload, { url, token, fetchImpl = fetch } = {}) {
+export async function publishFeed(payload, { url, token, fetchImpl = fetch, timeoutMs = 15_000, allowInsecure = false } = {}) {
   if (!url) throw new Error("feed publishing needs --url or LIFEGUARD_FEED_URL")
+  assertSecureUrl(url, { allowInsecure })
   const headers = { "Content-Type": "application/json", "X-Model-Lifeguard-Feed": "v1" }
   if (token) headers.Authorization = `Bearer ${token}`
-  const response = await fetchImpl(url, { method: "POST", headers, body: JSON.stringify(payload) })
+  const response = await fetchWithTimeout(url, { method: "POST", headers, body: JSON.stringify(payload) }, { timeoutMs, fetchImpl })
   return { ok: response.ok, status: response.status }
 }
 

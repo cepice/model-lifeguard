@@ -100,6 +100,8 @@ Options:
   --to a/b             alias: replacement model reference
   --machine-id x       sync: stable local machine label
   --harness opencode   sync: health file to push/pull
+  --allow-insecure     allow plaintext HTTP for non-loopback endpoints
+  --timeout ms         network timeout for sync, feed, notify and quota calls
   --json           machine-readable output
   --concurrency n  models tested at once (default 4)
 `
@@ -645,6 +647,8 @@ async function commandNotify(args) {
     topic: typeof args.topic === "string" ? args.topic : undefined,
     url: typeof args.url === "string" ? args.url : undefined,
     dryRun: args["dry-run"] === true,
+    timeoutMs: Number(args.timeout ?? 15_000),
+    allowInsecure: args["allow-insecure"] === true,
   })
 
   if (args.json) console.log(JSON.stringify(result, null, 2))
@@ -689,6 +693,8 @@ async function commandSync(args) {
       url: typeof args.url === "string" ? args.url : process.env.LIFEGUARD_SYNC_URL,
       token: process.env.LIFEGUARD_SYNC_TOKEN,
       harness,
+      timeoutMs: Number(args.timeout ?? 15_000),
+      allowInsecure: args["allow-insecure"] === true,
       ...(subcommand === "push" ? { machineID: config.machineID } : {}),
     }
     const result = subcommand === "push" ? await pushHealth(options) : await pullHealth(options)
@@ -875,6 +881,8 @@ async function commandAccount(args) {
           status = await fetchProviderQuota(entry.providerID, {
             key: process.env[entry.env],
             endpoint: entry.endpoint,
+            timeoutMs: Number(args.timeout ?? 15_000),
+            allowInsecure: args["allow-insecure"] === true,
           })
         } catch (error) {
           status = { ok: false, reason: `fetch-error:${String(error).slice(0, 60)}` }
@@ -940,6 +948,8 @@ async function commandFeed(args) {
     published = await publishFeed(payload, {
       url,
       token: process.env.LIFEGUARD_FEED_TOKEN,
+      timeoutMs: Number(args.timeout ?? 15_000),
+      allowInsecure: args["allow-insecure"] === true,
     })
     if (!published.ok) process.exitCode = 1
   }

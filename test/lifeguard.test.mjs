@@ -28,6 +28,7 @@ import { createPrivateSync } from "../server/private-sync.mjs"
 import { createDashboard } from "../server/dashboard.mjs"
 import { checkBearer, checkSecret } from "../src/auth.mjs"
 import { createRateLimiter } from "../src/rate-limit.mjs"
+import { assertSecureUrl, fetchWithTimeout } from "../src/http.mjs"
 import { acquire, clearIfAbandoned, isLocked, lockPath, release } from "../src/lock.mjs"
 import { createServer } from "node:http"
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
@@ -1436,6 +1437,25 @@ test("abandoned lock cleanup keeps live processes and removes dead ones", async 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("HTTP helpers enforce HTTPS and attach a timeout signal", async () => {
+  assert.throws(() => assertSecureUrl("http://example.com/feed"), /plaintext HTTP/)
+  assert.equal(assertSecureUrl("https://example.com/feed").protocol, "https:")
+  assert.equal(assertSecureUrl("http://127.0.0.1:8787").protocol, "http:")
+  assert.equal(assertSecureUrl("http://example.com/feed", { allowInsecure: true }).protocol, "http:")
+  let signal
+  await fetchWithTimeout("https://example.com", {}, { timeoutMs: 1234, fetchImpl: async (_url, options) => { signal = options.signal; return { ok: true } } })
+  assert.ok(signal instanceof AbortSignal)
+})
+
+test("feed publishing refuses plaintext remote endpoints before fetch", async () => {
+  let called = false
+  await assert.rejects(
+    publishFeed({ models: [] }, { url: "http://example.com/feed", fetchImpl: async () => { called = true; return { ok: true } } }),
+    /plaintext HTTP/,
+  )
+  assert.equal(called, false)
 })
 
 test("dashboard query token is allowed only when explicitly enabled", async () => {  const previousHome = process.env.LIFEGUARD_HOME
