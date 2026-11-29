@@ -4,7 +4,7 @@ import test from "node:test"
 import { classifyText, looksAnswered } from "../src/errors.mjs"
 import { record, isDead, stale, summary, emptyHealth } from "../src/health.mjs"
 import { discover } from "../src/discover.mjs"
-import { flatten, looksFree } from "../src/catalog.mjs"
+import { catalog, catalogCachePath, catalogInfo, flatten, looksFree } from "../src/catalog.mjs"
 import { tally } from "../src/probe.mjs"
 import { reliability, reliabilityReport, appendObservation } from "../src/reliability.mjs"
 import { doctor } from "../src/doctor.mjs"
@@ -27,7 +27,7 @@ import { defaultSyncConfig, loadSyncConfig, mergeHealth, saveSyncConfig } from "
 import { createPrivateSync } from "../server/private-sync.mjs"
 import { createDashboard } from "../server/dashboard.mjs"
 import { createServer } from "node:http"
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -115,6 +115,87 @@ test("the free suffix counts as free even without a price", () => {
   assert.equal(looksFree({ key: "acme/thing:free", id: "thing:free", free: false }), true)
   assert.equal(looksFree({ key: "acme/thing-free", id: "thing-free", free: false }), true)
   assert.equal(looksFree({ key: "acme/thing", id: "thing", free: false }), false)
+})
+
+test("catalog success writes an atomic disk cache", async () => {
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-catalog-"))
+  process.env.LIFEGUARD_HOME = dir
+  const data = { acme: { name: "Acme", models: { one: { id: "one", tool_call: true } } } }
+  const at = Date.parse("2026-11-29T12:00:00.000Z")
+  try {
+    const raw = await catalog({
+      force: true,
+      now: () => at,
+      fetchImpl: async (_url, options) => {
+        assert.ok(options.signal instanceof AbortSignal)
+        return { ok: true, json: async () => data }
+      },
+    })
+    assert.deepEqual(raw, data)
+    const path = catalogCachePath()
+    assert.equal(existsSync(path), true)
+    const cached = JSON.parse(readFileSync(path, "utf8"))
+    assert.equal(cached.fetchedAt, "2026-11-29T12:00:00.000Z")
+    assert.deepEqual(cached.data, data)
+    assert.equal(readdirSync(dir).some((name) => name.includes(".tmp-")), false)
+    assert.equal(catalogInfo().stale, false)
+    assert.equal(catalogInfo().source, "network")
+  } finally {
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("catalog fetch failure falls back to stale disk data", async () => {
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-catalog-"))
+  process.env.LIFEGUARD_HOME = dir
+  const data = { acme: { models: { one: { id: "one" } } } }
+  const at = Date.parse("2026-11-29T12:00:00.000Z")
+  try {
+    await catalog({ force: true, now: () => at, fetchImpl: async () => ({ ok: true, json: async () => data }) })
+    const raw = await catalog({ force: true, fetchImpl: async () => { throw new Error("offline") } })
+    assert.deepEqual(raw, data)
+    assert.equal(catalogInfo().available, true)
+    assert.equal(catalogInfo().stale, true)
+    assert.equal(catalogInfo().source, "disk")
+    assert.equal(catalogInfo().fetchedAt, "2026-11-29T12:00:00.000Z")
+  } finally {
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("catalog failure without cache throws catalog-unavailable", async () => {
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-catalog-"))
+  process.env.LIFEGUARD_HOME = dir
+  try {
+    await assert.rejects(
+      catalog({ force: true, fetchImpl: async () => ({ ok: false, status: 503 }) }),
+      (error) => error.code === "catalog-unavailable",
+    )
+    assert.equal(catalogInfo().available, false)
+    assert.equal(catalogInfo().fetchedAt, null)
+  } finally {
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("doctor marks catalog-dependent checks as skipped when unavailable", () => {
+  const report = doctor({
+    chain: ["acme/one"],
+    models: [],
+    health: emptyHealth("test"),
+    catalogAvailable: false,
+  })
+  assert.ok(report.issues.some((issue) => issue.code === "catalog-unavailable"))
+  assert.equal(report.issues.some((issue) => issue.code === "unknown-model"), false)
 })
 
 test("discover finds cheaper models and respects the provider scope", () => {

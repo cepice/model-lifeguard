@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs"
 
-import { catalog, flatten, formatCost, looksFree } from "../src/catalog.mjs"
+import { catalog, catalogInfo, flatten, formatCost, looksFree } from "../src/catalog.mjs"
 import { discover, verdict } from "../src/discover.mjs"
 import { defaultPath, load, record, save, stale, summary } from "../src/health.mjs"
 import { detect, get, known } from "../src/adapters/index.mjs"
@@ -128,6 +128,13 @@ function fail(message) {
   process.exit(1)
 }
 
+function warnStaleCatalog() {
+  const current = catalogInfo()
+  if (current.available && current.stale) {
+    console.warn(`warning: using stale catalog data from ${current.fetchedAt ?? "unknown date"}`)
+  }
+}
+
 function resolveChain(args) {
   if (typeof args.chain === "string") {
     return args.chain.split(",").map((entry) => entry.trim()).filter(Boolean)
@@ -212,6 +219,7 @@ async function runProbe({ adapter, path, health, args }) {
 async function commandDiscover(args) {
   const chain = resolveChain(args)
   const raw = await catalog()
+  warnStaleCatalog()
   const models = flatten(raw)
   const days = Number(args.days ?? 90)
 
@@ -328,7 +336,16 @@ async function commandChain(args) {
 async function commandDoctor(args) {
   const chain = resolveChain(args)
   const adapter = args.harness ? get(args.harness) : detect()[0]
-  const models = flatten(await catalog())
+  let models = []
+  let catalogAvailable = true
+  try {
+    models = flatten(await catalog())
+    warnStaleCatalog()
+  } catch (error) {
+    if (error?.code !== "catalog-unavailable") throw error
+    catalogAvailable = false
+    console.warn("warning: skipped catalog-dependent checks because the catalog is unavailable")
+  }
   const health = load(defaultPath(adapter?.id))
   const policy = existsSync(policyPath()) ? loadPolicy() : undefined
   const aliases = existsSync(aliasConfigPath()) ? loadAliases() : undefined
@@ -350,6 +367,7 @@ async function commandDoctor(args) {
     policy,
     monthlySpend: Number.isFinite(monthlySpend) ? monthlySpend : 0,
     aliases,
+    catalogAvailable,
   })
 
   if (args.json) {
@@ -502,7 +520,9 @@ async function commandExplain(args) {
 
 async function commandDrift(args) {
   const chain = resolveChain(args)
-  const models = flatten(await catalog())
+  const raw = await catalog()
+  warnStaleCatalog()
+  const models = flatten(raw)
   const providers = typeof args.providers === "string"
     ? args.providers.split(",").map((entry) => entry.trim()).filter(Boolean)
     : [...new Set(chain.map((key) => key.split("/")[0]))]

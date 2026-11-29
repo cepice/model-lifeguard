@@ -4,7 +4,7 @@
 // models, keep a dead provider first, or ask a model without tool support to do
 // agent work. These are easy to detect before they cost real requests.
 
-import { formatCost, looksFree } from "./catalog.mjs"
+import { looksFree } from "./catalog.mjs"
 import { isDead, stale } from "./health.mjs"
 import { quotaState, formatCountdown } from "./quota.mjs"
 import { evaluatePolicy } from "./policy.mjs"
@@ -29,6 +29,7 @@ export function doctor({
   now = new Date(),
   monthlySpend = 0,
   aliases,
+  catalogAvailable = true,
 }) {
   const issues = []
   const add = (severity, code, message, fix, model) => {
@@ -41,6 +42,9 @@ export function doctor({
   }
 
   const byKey = new Map(models.map((model) => [model.key, model]))
+  if (!catalogAvailable) {
+    add("info", "catalog-unavailable", "skipped: catalog unavailable", "Catalog-dependent checks will run after the catalog is reachable again.")
+  }
   const providerSet = configuredProviders ? new Set(configuredProviders) : undefined
   const seen = new Set()
   const firstFree = chain.findIndex((key) => {
@@ -73,7 +77,7 @@ export function doctor({
       )
     }
 
-    if (!model) {
+    if (!model && catalogAvailable) {
       add("warn", "unknown-model", `Entry ${position} is not in the models.dev catalog: ${key}`, "Check the ID if it should be a public model.", key)
       const alias = resolveAlias(key, { models, aliases })
       if (alias.resolved) {
@@ -81,7 +85,7 @@ export function doctor({
       } else if (alias.candidates.length > 1) {
         add("warn", "alias-ambiguous", `Entry ${position} has several possible replacements: ${alias.candidates.join(", ")}`, "Choose one explicitly in aliases.json.", key)
       }
-    } else {
+    } else if (model) {
       if (!model.tools) {
         add("error", "no-tools", `Entry ${position} does not support tool calls: ${key}`, "Use a tool-capable model or remove it.", key)
       }
