@@ -33,7 +33,7 @@ function unavailable(message, cause) {
 }
 
 function validCatalog(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0
 }
 
 function readDiskCache(path = catalogCachePath()) {
@@ -42,6 +42,7 @@ function readDiskCache(path = catalogCachePath()) {
     const raw = JSON.parse(readFileSync(path, "utf8"))
     const fetchedAt = Date.parse(raw?.fetchedAt ?? "")
     if (!validCatalog(raw?.data) || !Number.isFinite(fetchedAt)) return undefined
+    if (fetchedAt > Date.now() + 5 * 60_000) return undefined
     return { data: raw.data, at: fetchedAt }
   } catch {
     return undefined

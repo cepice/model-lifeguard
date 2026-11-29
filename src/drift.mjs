@@ -47,7 +47,9 @@ export function saveSnapshot(snapshot, path = snapshotPath()) {
 }
 
 function percentChange(before, after) {
-  if (!Number.isFinite(before) || !Number.isFinite(after) || before === 0) return null
+  if (!Number.isFinite(before) || !Number.isFinite(after)) return null
+  if (before === 0 && after === 0) return null
+  if (before === 0) return after > 0 ? 100 : after < 0 ? -100 : null
   return ((after - before) / before) * 100
 }
 

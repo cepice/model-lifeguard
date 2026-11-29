@@ -5,7 +5,11 @@ import { join } from "node:path"
 import { homedir } from "node:os"
 
 export function opencodeConfigPath() {
-  return join(homedir(), ".config", "opencode", "opencode.json")
+  const roots = []
+  if (process.env.XDG_CONFIG_HOME) roots.push(join(process.env.XDG_CONFIG_HOME, "opencode", "opencode.json"))
+  if (process.env.APPDATA) roots.push(join(process.env.APPDATA, "opencode", "opencode.json"))
+  roots.push(join(homedir(), ".config", "opencode", "opencode.json"))
+  return roots.find((path) => existsSync(path)) ?? roots.at(-1)
 }
 
 export function chainFromOpencodeConfig(path = opencodeConfigPath()) {

@@ -6,10 +6,12 @@
 // because an agent listed the available tools.
 
 import { execFile } from "node:child_process"
+import { readFileSync } from "node:fs"
 import { createInterface } from "node:readline"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 const CLI = fileURLToPath(new URL("../bin/lifeguard.mjs", import.meta.url))
+const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version
 const PROTOCOL_VERSION = "2024-11-05"
 
 export const TOOLS = [
@@ -180,7 +182,7 @@ export async function handleRequest(request, { call = callCli } = {}) {
               resources: { subscribe: false, listChanged: false },
               prompts: { listChanged: false },
             },
-            serverInfo: { name: "model-lifeguard", version: "0.4.0" },
+            serverInfo: { name: "model-lifeguard", version: VERSION },
           },
         }
 
@@ -228,7 +230,10 @@ export async function handleRequest(request, { call = callCli } = {}) {
             break
           case "lifeguard_drift":
             command = "drift"
-            args = flags(input, { providers: "--providers", threshold: "--threshold", save: "--save" })
+            args = [
+              ...flags(input, { providers: "--providers", threshold: "--threshold", save: "--save" }),
+              ...(input?.save === true ? [] : ["--no-save-baseline"]),
+            ]
             break
           default:
             return rpcError(id, -32602, `unknown tool: ${name}`)
@@ -245,7 +250,10 @@ export async function handleRequest(request, { call = callCli } = {}) {
         if (uri !== "lifeguard://health" && uri !== "lifeguard://drift") {
           return rpcError(id, -32602, `unknown resource: ${uri}`)
         }
-        const value = await call(uri === "lifeguard://health" ? "status" : "drift", [])
+        const value = await call(
+          uri === "lifeguard://health" ? "status" : "drift",
+          uri === "lifeguard://drift" ? ["--no-save-baseline"] : [],
+        )
         return {
           jsonrpc: "2.0",
           id,

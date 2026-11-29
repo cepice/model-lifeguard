@@ -14,7 +14,7 @@ export function checkSecret(value, secret) {
 
 export function checkBearer(header, secret) {
   if (typeof header !== "string") return false
-  const match = /^Bearer ([^\s]+)$/.exec(header)
+  const match = /^Bearer\s+(\S+)$/i.exec(header)
   if (!match) return false
   return checkSecret(match[1], secret)
 }

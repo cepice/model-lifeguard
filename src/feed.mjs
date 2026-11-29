@@ -60,7 +60,7 @@ export function feedEnabled() {
 }
 
 function roundHour(value) {
-  const at = Date.parse(value ?? "")
+  const at = typeof value === "number" ? value : Date.parse(value ?? "")
   if (!Number.isFinite(at)) return null
   return new Date(Math.floor(at / 3_600_000) * 3_600_000).toISOString()
 }
@@ -153,7 +153,7 @@ export function buildFeed(health, config = loadFeedConfig(), now = new Date().to
   }
 
   models.sort((a, b) => a.providerID.localeCompare(b.providerID) || a.modelID.localeCompare(b.modelID))
-  return { schema: SCHEMA, generatedAt: now, models }
+  return { schema: SCHEMA, generatedAt: roundHour(now), models }
 }
 
 export function writeFeed(payload, path) {
@@ -167,7 +167,7 @@ const LATENCY_BUCKETS = new Set(["lt-1s", "1-3s", "3-10s", "gte-10s"])
  * Validate and sanitise an incoming community feed. The server must never trust
  * a publisher to have used buildFeed itself.
  */
-export function sanitizeFeedPayload(input, { maxModels = 1_000 } = {}) {
+export function sanitizeFeedPayload(input, { maxModels = 1_000, now = new Date().toISOString() } = {}) {
   if (!input || input.schema !== SCHEMA) throw new Error("unsupported feed schema")
   if (!Array.isArray(input.models)) throw new Error("feed.models must be an array")
   if (input.models.length > maxModels) throw new Error(`feed has more than ${maxModels} models`)
@@ -182,6 +182,7 @@ export function sanitizeFeedPayload(input, { maxModels = 1_000 } = {}) {
     if (typeof raw.ok !== "boolean") throw new Error("model.ok must be boolean")
     const checkedAt = roundHour(raw.checkedAt)
     if (!checkedAt) throw new Error("model.checkedAt is invalid")
+    const boundedCheckedAt = Date.parse(checkedAt) > Date.now() + 5 * 60_000 ? roundHour(now) : checkedAt
     const samples = Number(raw.samples)
     if (!Number.isInteger(samples) || samples < 1 || samples > 1_000_000) throw new Error("model.samples is invalid")
     const successRate = Number(raw.successRate)
@@ -194,7 +195,7 @@ export function sanitizeFeedPayload(input, { maxModels = 1_000 } = {}) {
       region: safeRegion(raw.region),
       ok: raw.ok,
       reason: reasonCategory(raw.reason),
-      checkedAt,
+      checkedAt: boundedCheckedAt,
       samples,
       successRate: Number(successRate.toFixed(3)),
       ...(raw.quotaBlocked === true ? { quotaBlocked: true } : {}),
@@ -203,7 +204,7 @@ export function sanitizeFeedPayload(input, { maxModels = 1_000 } = {}) {
     })
   }
 
-  return { schema: SCHEMA, generatedAt: new Date(generatedAt).toISOString(), models }
+  return { schema: SCHEMA, generatedAt: roundHour(generatedAt), models }
 }
 
 export function mergeFeed(store, incoming, now = new Date().toISOString()) {

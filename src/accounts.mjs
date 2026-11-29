@@ -121,9 +121,19 @@ export function selectAccount(config, state, provider, { now = Date.now(), env =
   if (!usable.length) return undefined
 
   const cursor = Number(providerState.cursor ?? 0)
-  const account = usable[cursor % usable.length]
-  const nextCursor = (cursor + 1) % usable.length
-  state.providers[provider] = { ...providerState, cursor: nextCursor, accounts: providerState.accounts ?? {} }
+  const startIndex = accounts.findIndex((account) => account.id === providerState.lastUsed)
+  const ordered = startIndex >= 0
+    ? [...accounts.slice(startIndex + 1), ...accounts.slice(0, startIndex + 1)]
+    : accounts
+  const account = ordered.find((entry) => usable.includes(entry))
+  if (!account) return undefined
+  const nextCursor = Number.isFinite(cursor) ? (Math.max(0, Math.floor(cursor)) + 1) % Math.max(1, accounts.length) : 1
+  state.providers[provider] = {
+    ...providerState,
+    cursor: nextCursor,
+    lastUsed: account.id,
+    accounts: providerState.accounts ?? {},
+  }
   return { account, key: env[account.env] }
 }
 

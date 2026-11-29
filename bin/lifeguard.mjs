@@ -66,6 +66,7 @@ Options:
   --max-attempts n retry budget used by doctor (default 10)
   --min-context n  minimum context tokens checked by doctor
   --save           drift: write the current catalog as the new baseline
+  --force          drift: allow saving a baseline from stale catalog data
   --threshold n    drift: minimum price change in percent (default 5)
   --from a/b       shadow: simulate a failure on this model
   --probe          shadow: also test candidates without saving anything
@@ -183,6 +184,7 @@ async function commandProbe(args) {
 
 async function runProbe({ adapter, path, args }) {
   const raw = await catalog()
+  warnStaleCatalog()
   const all = flatten(raw)
   const supported = await adapter.listModels()
   const supportedKeys = supported ? new Set(supported.map((model) => model.key)) : undefined
@@ -408,6 +410,7 @@ async function commandCanary(args) {
   if (!keys.length) fail("no model to test. Use --model provider/model")
 
   const models = flatten(await catalog())
+  warnStaleCatalog()
   const byKey = new Map(models.map((model) => [model.key, model]))
   const path = defaultPath(adapter.id)
   const useLock = args["no-lock"] !== true
@@ -439,7 +442,7 @@ async function commandCanary(args) {
         const liveness = report.ok || /^capability-failed:/.test(report.reason ?? "")
         record(health, key, {
           ok: liveness,
-          reason: liveness ? report.reason : report.reason,
+          reason: report.reason,
           detail: report.detail ?? null,
           latencyMs: report.latencyMs,
           capabilities: report.capabilities,
@@ -460,6 +463,7 @@ async function commandBenchmark(args) {
   const key = args.model
   const slash = key.indexOf("/")
   const models = flatten(await catalog())
+  warnStaleCatalog()
   const model = models.find((entry) => entry.key === key) ?? {
     providerID: key.slice(0, slash),
     id: key.slice(slash + 1),
@@ -531,25 +535,31 @@ async function commandDrift(args) {
 
   const current = makeSnapshot(scoped)
   const previous = loadSnapshot()
+  const staleCatalog = catalogInfo().stale
+  const wantsSave = args.save === true || (!previous && args["no-save-baseline"] !== true)
+  const saveAllowed = wantsSave && (!staleCatalog || args.force === true)
+  if (wantsSave && !saveAllowed) console.warn("warning: refusing to save a drift baseline from stale catalog data (use --force to override)")
   const threshold = Number(args.threshold ?? 5)
   const report = previous
     ? compareSnapshots(previous, current, Number.isFinite(threshold) ? threshold : 5)
     : { baseline: true, checkedAt: current.savedAt, previousAt: null, counts: { added: 0, removed: 0, changed: 0 } }
 
-  if (!previous || args.save === true) saveSnapshot(current)
+  if (saveAllowed) saveSnapshot(current)
 
   if (args.json) {
-    console.log(JSON.stringify({ ...report, saved: !previous || args.save === true }, null, 2))
+    console.log(JSON.stringify({ ...report, catalog: catalogInfo(), saved: saveAllowed, driftSaveSkipped: wantsSave && !saveAllowed }, null, 2))
     return
   }
 
   if (!previous) {
-    console.log(`drift: baseline saved with ${Object.keys(current.models).length} model(s)`)
+    console.log(saveAllowed
+      ? `drift: baseline saved with ${Object.keys(current.models).length} model(s)`
+      : "drift: baseline not saved because the catalog is stale")
     console.log("Run again after the catalog changes to see a comparison.")
     return
   }
   console.log(formatDrift(report))
-  if (args.save === true) console.log("\nnew baseline saved")
+  if (args.save === true) console.log(saveAllowed ? "\nnew baseline saved" : "\nbaseline not saved because the catalog is stale")
 }
 
 async function commandShadow(args) {
@@ -629,7 +639,8 @@ async function commandNotify(args) {
     const providerSet = providers.length ? new Set(providers) : undefined
     const current = makeSnapshot(providerSet ? models.filter((model) => providerSet.has(model.providerID)) : models)
     const previous = loadSnapshot()
-    const report = previous ? compareSnapshots(previous, current, Number(args.threshold ?? 5)) : null
+    const threshold = Number(args.threshold ?? 5)
+    const report = previous ? compareSnapshots(previous, current, Number.isFinite(threshold) ? threshold : 5) : null
     payload = report
       ? formatDriftNotification(report)
       : { title: "model-lifeguard drift", message: "No baseline yet. Run `lifeguard drift` once before enabling drift notifications.", level: "info" }

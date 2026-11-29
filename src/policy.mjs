@@ -40,8 +40,25 @@ export function loadPolicy(path = policyPath()) {
   }
 }
 
+export function validTimezone(zone) {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: zone }).resolvedOptions()
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function validFreeHours(windows) {
+  return Array.isArray(windows) && windows.every((window) =>
+    window && /^\d{1,2}:\d{2}$/.test(window.start ?? "") && /^\d{1,2}:\d{2}$/.test(window.end ?? ""),
+  )
+}
+
 export function savePolicy(policy, path = policyPath()) {
   const next = { ...defaultPolicy(), ...policy, version: 1 }
+  if (!validTimezone(next.timezone)) throw new Error("invalid policy timezone")
+  if (!validFreeHours(next.freeOnlyHours)) throw new Error("invalid policy free-only hours")
   atomicWrite(path, JSON.stringify(next, null, 2))
   return next
 }
@@ -125,7 +142,11 @@ export function evaluatePolicy({
     }
   }
 
-  if ((policy.freeOnlyHours ?? []).length && !free) {
+  if (!validTimezone(policy.timezone ?? "UTC")) {
+    add("policy-invalid-timezone", `Invalid policy timezone: ${policy.timezone}`)
+  } else if ((policy.freeOnlyHours ?? []).length && !validFreeHours(policy.freeOnlyHours)) {
+    add("policy-invalid-free-hours", "Free-only windows are not valid 24-hour ranges.")
+  } else if ((policy.freeOnlyHours ?? []).length && !free) {
     const minutes = localMinutes(now, policy.timezone ?? "UTC")
     const allowedNow = policy.freeOnlyHours.some((window) => inWindow(minutes, window))
     if (!allowedNow) add("outside-free-hours", `Paid models are allowed only during the configured free-only windows (${policy.timezone}).`)

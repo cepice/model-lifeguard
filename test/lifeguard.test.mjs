@@ -1439,8 +1439,97 @@ test("abandoned lock cleanup keeps live processes and removes dead ones", async 
   }
 })
 
-test("HTTP helpers enforce HTTPS and attach a timeout signal", async () => {
-  assert.throws(() => assertSecureUrl("http://example.com/feed"), /plaintext HTTP/)
+test("feed payloads round timestamps and clamp future reports", () => {
+  const payload = sanitizeFeedPayload({
+    schema: "model-lifeguard.feed/v1",
+    generatedAt: "2026-11-28T16:23:45.000Z",
+    models: [{
+      providerID: "acme",
+      modelID: "one",
+      ok: true,
+      checkedAt: "9999-01-01T00:00:00.000Z",
+      samples: 1,
+      successRate: 1,
+    }],
+  }, { now: "2026-11-28T16:00:00.000Z" })
+  assert.equal(payload.generatedAt, "2026-11-28T16:00:00.000Z")
+  assert.equal(payload.models[0].checkedAt, "2026-11-28T16:00:00.000Z")
+})
+
+test("drift reports a move from free to paid", () => {
+  const before = makeSnapshot([{ key: "acme/one", input: 0, output: 0, context: 1000, tools: true, released: 0 }])
+  const after = makeSnapshot([{ key: "acme/one", input: 1, output: 2, context: 1000, tools: true, released: 0 }])
+  const report = compareSnapshots(before, after)
+  assert.equal(report.changed.length, 1)
+  assert.ok(report.changed[0].changes.some((entry) => entry.percent === 100))
+})
+
+test("future-dated and empty catalog caches are ignored", async () => {
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-catalog-"))
+  process.env.LIFEGUARD_HOME = dir
+  try {
+    writeFileSync(catalogCachePath(), JSON.stringify({ fetchedAt: "9999-01-01T00:00:00.000Z", data: { acme: { models: {} } } }))
+    await assert.rejects(catalog({ force: true, fetchImpl: async () => { throw new Error("offline") } }), /catalog-unavailable/)
+    writeFileSync(catalogCachePath(), JSON.stringify({ fetchedAt: new Date().toISOString(), data: {} }))
+    await assert.rejects(catalog({ force: true, fetchImpl: async () => { throw new Error("offline") } }), /catalog-unavailable/)
+  } finally {
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("invalid policy timezone is a violation, not an exception", () => {
+  const result = evaluatePolicy({
+    policy: { ...defaultPolicy(), timezone: "Not/AZone" },
+    model: { key: "acme/one", providerID: "acme", tools: true, free: true },
+    health: emptyHealth(),
+  })
+  assert.equal(result.allowed, false)
+  assert.ok(result.violations.some((entry) => entry.code === "policy-invalid-timezone"))
+})
+
+test("policy save rejects invalid timezone and free hours", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-policy-"))
+  const path = join(dir, "policy.json")
+  try {
+    assert.throws(() => savePolicy({ ...defaultPolicy(), timezone: "Not/AZone" }, path), /timezone/)
+    assert.throws(() => savePolicy({ ...defaultPolicy(), freeOnlyHours: [{ start: "x", end: "y" }] }, path), /free-only/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("account selection rotates across all usable accounts", () => {
+  const config = { providers: { acme: [
+    { id: "a", env: "KEY_A" }, { id: "b", env: "KEY_B" }, { id: "c", env: "KEY_C" },
+  ] } }
+  const state = { providers: {} }
+  const env = { KEY_A: "a", KEY_B: "b", KEY_C: "c" }
+  const first = selectAccount(config, state, "acme", { env })
+  const second = selectAccount(config, state, "acme", { env })
+  const third = selectAccount(config, state, "acme", { env })
+  assert.deepEqual([first.account.id, second.account.id, third.account.id], ["a", "b", "c"])
+})
+
+test("bearer comparison accepts lowercase scheme", () => {
+  assert.equal(checkBearer("bearer secret", "secret"), true)
+})
+
+test("MCP advertises the package version and drift reads never seed a baseline", async () => {
+  const response = await handleRequest({ jsonrpc: "2.0", id: 1, method: "initialize" })
+  const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version
+  assert.equal(response.result.serverInfo.version, version)
+  const calls = []
+  await handleRequest(
+    { jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: "lifeguard://drift" } },
+    { call: async (command, args) => { calls.push([command, args]); return { models: [] } } },
+  )
+  assert.deepEqual(calls, [["drift", ["--no-save-baseline"]]])
+})
+
+test("HTTP helpers enforce HTTPS and attach a timeout signal", async () => {  assert.throws(() => assertSecureUrl("http://example.com/feed"), /plaintext HTTP/)
   assert.equal(assertSecureUrl("https://example.com/feed").protocol, "https:")
   assert.equal(assertSecureUrl("http://127.0.0.1:8787").protocol, "http:")
   assert.equal(assertSecureUrl("http://example.com/feed", { allowInsecure: true }).protocol, "http:")
