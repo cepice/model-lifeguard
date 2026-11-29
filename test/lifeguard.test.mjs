@@ -1191,6 +1191,38 @@ test("private sync server requires a token and merges pushed health", async () =
   }
 })
 
+test("private sync server rejects prototype-polluting harness IDs", async () => {
+  const sync = createPrivateSync({ token: "secret" })
+  const server = createServer(sync.handler)
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const response = await fetch(`${base}/v1/private/health?harness=opencode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret" },
+      body: JSON.stringify({ machineID: "laptop", harness: "__proto__", health: { models: {} } }),
+    })
+    assert.equal(response.status, 400)
+    assert.equal(Object.getPrototypeOf(sync.store().harnesses), Object.prototype)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test("health sync ignores prototype-polluting model keys", () => {
+  const local = emptyHealth("test")
+  const remote = JSON.parse('{"version":3,"harness":"test","models":{"__proto__":{"ok":true},"acme/one":{"ok":true}}}')
+  const merged = mergeHealth(local, remote)
+  assert.deepEqual(Object.keys(merged.models), ["acme/one"])
+  assert.equal(Object.getPrototypeOf(merged.models), Object.prototype)
+})
+
+test("composite action passes inputs through env and invokes the source script", () => {
+  const action = readFileSync(new URL("../action.yml", import.meta.url), "utf8")
+  assert.match(action, /LIFEGUARD_ARGS: \$\{\{ inputs\.args \}\}/)
+  assert.match(action, /node "\$ACTION_PATH\/bin\/lifeguard\.mjs"/)
+  assert.equal(action.includes("${{ inputs.args }}'"), false)
+})
 test("dashboard serves HTML and a read-only overview", async () => {
   const previousHome = process.env.LIFEGUARD_HOME
   const dir = mkdtempSync(join(tmpdir(), "lifeguard-dashboard-"))

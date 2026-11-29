@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { homedir } from "node:os"
 import { defaultPath, load, save } from "./health.mjs"
+import { safeID, safeModelKey } from "./keys.mjs"
 
 function baseDir() {
   return process.env.LIFEGUARD_HOME ?? join(homedir(), ".model-lifeguard")
@@ -32,7 +33,15 @@ export function loadSyncConfig(path = syncConfigPath()) {
 }
 
 export function saveSyncConfig(config, path = syncConfigPath()) {
-  const next = { ...defaultSyncConfig(), ...config, version: 1 }
+  if (config.machineID !== null && config.machineID !== undefined && !safeID(config.machineID)) {
+    throw new Error("invalid machine ID")
+  }
+  const next = {
+    ...defaultSyncConfig(),
+    ...config,
+    version: 1,
+    harnesses: Array.isArray(config.harnesses) ? config.harnesses.filter((entry) => safeID(entry)) : [],
+  }
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, JSON.stringify(next, null, 2))
   return next
@@ -65,6 +74,7 @@ export function mergeHealth(local, remote, now = new Date().toISOString()) {
   if (!remote?.models) return local
   const models = { ...(local?.models ?? {}) }
   for (const [key, incoming] of Object.entries(remote.models ?? {})) {
+    if (!safeModelKey(key)) continue
     const current = models[key]
     if (!current) {
       models[key] = { ...incoming, observations: mergeObservations([], incoming.observations) }

@@ -16,9 +16,16 @@ runs:
       uses: actions/setup-node@v4
       with:
         node-version: "22"
-    - name: Install model-lifeguard from this checkout
-      shell: bash
-      run: npm install --no-save --no-package-lock --ignore-scripts "${{ github.action_path }}"
     - name: Run
       shell: bash
-      run: '"${{ github.action_path }}/node_modules/.bin/lifeguard" "${{ inputs.command }}" ${{ inputs.args }}'
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        LIFEGUARD_COMMAND: ${{ inputs.command }}
+        LIFEGUARD_ARGS: ${{ inputs.args }}
+      run: |
+        case "$LIFEGUARD_COMMAND" in
+          probe|discover|status|doctor|canary|bench|explain|drift|shadow|notify|feed|account|policy|alias|sync|chain|harnesses) ;;
+          *) echo "Unsupported lifeguard command: $LIFEGUARD_COMMAND" >&2; exit 2 ;;
+        esac
+        read -r -a extra_args <<< "$LIFEGUARD_ARGS"
+        node "$ACTION_PATH/bin/lifeguard.mjs" "$LIFEGUARD_COMMAND" "${extra_args[@]}"

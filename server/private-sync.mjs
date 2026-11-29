@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path"
 import { mergeHealth } from "../src/sync.mjs"
 import { checkBearer } from "../src/auth.mjs"
+import { safeID } from "../src/keys.mjs"
 
 function send(response, status, body, headers = {}) {
   response.writeHead(status, {
@@ -23,7 +24,13 @@ function loadStore(file) {
   if (!file || !existsSync(file)) return { version: 1, harnesses: {} }
   try {
     const raw = JSON.parse(readFileSync(file, "utf8"))
-    return raw?.harnesses && typeof raw.harnesses === "object" ? raw : { version: 1, harnesses: {} }
+    const harnesses = {}
+    for (const [key, value] of Object.entries(raw?.harnesses ?? {})) {
+      if (safeID(key) && value?.health?.models && typeof value.health.models === "object") {
+        harnesses[key] = value
+      }
+    }
+    return { version: 1, harnesses }
   } catch {
     return { version: 1, harnesses: {} }
   }
@@ -45,10 +52,6 @@ function readBody(request, maxBytes) {
     request.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
     request.on("error", reject)
   })
-}
-
-function safeID(value) {
-  return typeof value === "string" && /^[\w.-]{1,80}$/.test(value) ? value : null
 }
 
 export function createPrivateSync({ file, token = process.env.LIFEGUARD_SYNC_TOKEN, maxBytes = 2 * 1024 * 1024 } = {}) {
