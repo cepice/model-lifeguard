@@ -46,6 +46,9 @@ export function doctor({
     add("info", "catalog-unavailable", "skipped: catalog unavailable", "Catalog-dependent checks will run after the catalog is reachable again.")
   }
   const providerSet = configuredProviders ? new Set(configuredProviders) : undefined
+  if (!providerSet) {
+    add("info", "provider-check-skipped", "skipped: provider reachability was not checked", "Pass configured providers from the harness when available.")
+  }
   const seen = new Set()
   const firstFree = chain.findIndex((key) => {
     const model = byKey.get(key)

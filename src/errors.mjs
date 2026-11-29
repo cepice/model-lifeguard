@@ -1,8 +1,8 @@
 // Turning a failure into a verdict.
 //
-// A model is only "dead" when the provider said so. Anything else — a timeout, a
-// crash in the harness, a prompt that got cut off — is inconclusive and must not
-// disable a model that actually works.
+// A model is "dead" when the provider refuses it or does not answer within the
+// harness deadline. Context overflow and content filters are not provider
+// failures and stay inconclusive.
 
 const QUOTA = /quota|credit|balance|billing|payment|usage limit|limit reached|daily limit|insufficient|exhausted/i
 const RATE = /rate.?limit|too many requests|overloaded|capacity|unavailable|timeout|timed out/i

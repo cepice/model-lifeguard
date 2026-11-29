@@ -11,8 +11,9 @@ permissions:
 
 jobs:
   publish:
-    # Opt-in twice: repository variable enables the workflow, a secret supplies
-    # the destination. No feed is produced when either is absent.
+    # The repository variable is the first opt-in. The destination secret and a
+    # real health file are checked in steps, because secrets cannot be used in
+    # job-level `if` conditions.
     if: ${{ vars.LIFEGUARD_FEED_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     env:
@@ -25,13 +26,30 @@ jobs:
           node-version: "22"
       - name: Install
         run: npm install --no-package-lock --ignore-scripts
+      - name: Check destination and health data
+        id: ready
+        shell: bash
+        run: |
+          if [ -z "$LIFEGUARD_FEED_URL" ]; then
+            echo "reason=LIFEGUARD_FEED_URL is not configured" >> "$GITHUB_OUTPUT"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          elif ! compgen -G "$HOME/.model-lifeguard/health-*.json" > /dev/null && [ ! -f "$HOME/.model-lifeguard/health.json" ]; then
+            echo "reason=no health data on this runner" >> "$GITHUB_OUTPUT"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Opt in for this run
+        if: steps.ready.outputs.ready == 'true'
         run: node bin/lifeguard.mjs feed --enable
       - name: Build sanitized artifact
+        if: steps.ready.outputs.ready == 'true'
         run: node bin/lifeguard.mjs feed --preview --output health-feed.json --json
       - name: Publish
+        if: steps.ready.outputs.ready == 'true'
         run: node bin/lifeguard.mjs feed --publish
       - name: Upload sanitized feed
+        if: steps.ready.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: model-lifeguard-feed

@@ -732,6 +732,30 @@ On Windows, a scheduled task or OpenCode's own automations work the same way.
 | --- | --- | --- |
 | `LIFEGUARD_HOME` | `~/.model-lifeguard` | where health files and the lock live |
 
+## Reliability and security hardening
+
+State files are written atomically with private permissions. A corrupt health
+file is moved aside as `*.broken-*` and replaced with an empty one instead of
+breaking every command. Concurrent probe/passive writes are serialized.
+
+`probe`, `canary`, `bench` and `shadow --probe` use an exclusive, owner-aware
+lock file. A second probe refuses to start, a stale lock is removed only when
+its PID is gone, and errors always release the lock.
+
+HTTP servers enforce bearer tokens in constant time, per-IP rate limits, JSON
+content types, body limits, security headers and bounded request bodies. The
+aggregator and dashboard refuse a non-loopback bind without a token. A dashboard
+query token is accepted only on loopback; use `Authorization: Bearer …`
+elsewhere. Never put the token in a URL you intend to log or share.
+
+Outbound requests have a 15-second timeout by default (`--timeout`). Remote
+HTTP endpoints that would receive credentials are rejected unless they are
+loopback or `--allow-insecure` is passed explicitly.
+
+Catalog data is cached on disk and survives outages. Stale data is reported, and
+`drift --save` refuses it unless `--force` is given. Empty or future-dated
+catalogs are rejected.
+
 ## Limitations
 
 - **It reacts to provider failures and checks basic capability, not quality.**

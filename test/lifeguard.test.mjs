@@ -5,7 +5,7 @@ import { classifyText, looksAnswered } from "../src/errors.mjs"
 import { record, isDead, stale, summary, emptyHealth, defaultPath, updateHealth } from "../src/health.mjs"
 import { discover } from "../src/discover.mjs"
 import { catalog, catalogCachePath, catalogInfo, flatten, looksFree } from "../src/catalog.mjs"
-import { tally } from "../src/probe.mjs"
+import { tally, probe } from "../src/probe.mjs"
 import { reliability, reliabilityReport, appendObservation } from "../src/reliability.mjs"
 import { doctor } from "../src/doctor.mjs"
 import { explain } from "../src/explain.mjs"
@@ -23,9 +23,9 @@ import { fetchGenericQuota, fetchOpenRouterQuota, normalizeQuota } from "../src/
 import { CASES, PACKS, runBenchmark } from "../src/benchmark.mjs"
 import { defaultPolicy, evaluatePolicy, loadPolicy, savePolicy } from "../src/policy.mjs"
 import { addAlias, defaultAliases, loadAliases, resolveAlias, saveAliases } from "../src/aliases.mjs"
-import { defaultSyncConfig, loadSyncConfig, mergeHealth, saveSyncConfig } from "../src/sync.mjs"
+import { defaultSyncConfig, loadSyncConfig, mergeHealth, pullHealth, pushHealth, saveSyncConfig } from "../src/sync.mjs"
 import { createPrivateSync } from "../server/private-sync.mjs"
-import { createDashboard } from "../server/dashboard.mjs"
+import { createDashboard, startDashboard } from "../server/dashboard.mjs"
 import { checkBearer, checkSecret } from "../src/auth.mjs"
 import { createRateLimiter } from "../src/rate-limit.mjs"
 import { assertSecureUrl, fetchWithTimeout } from "../src/http.mjs"
@@ -55,7 +55,7 @@ test("a content filter is not a model problem", () => {
   assert.equal(classifyText("blocked by content policy", undefined).ok, undefined)
 })
 
-test("a timeout is inconclusive, not dead", () => {
+test("a timeout is a dead verdict by design", () => {
   assert.equal(classifyText("connection timed out").ok, false)
 })
 
@@ -1527,6 +1527,80 @@ test("MCP advertises the package version and drift reads never seed a baseline",
     { call: async (command, args) => { calls.push([command, args]); return { models: [] } } },
   )
   assert.deepEqual(calls, [["drift", ["--no-save-baseline"]]])
+})
+
+test("probe respects concurrency and retries inconclusive results", async () => {
+  let inFlight = 0
+  let maxInFlight = 0
+  let attempts = 0
+  const adapter = {
+    async test(model) {
+      inFlight++
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      attempts++
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      inFlight--
+      return model.key === "acme/two" && attempts < 3
+        ? { ok: undefined, reason: "timeout" }
+        : { ok: true, reason: "ok" }
+    },
+  }
+  const models = ["acme/one", "acme/two", "acme/three", "acme/four", "acme/five"].map((key) => ({ key }))
+  const results = await probe({ adapter, models, concurrency: 2, retries: 1 })
+  assert.equal(maxInFlight, 2)
+  assert.equal(Object.keys(results).length, 5)
+  assert.equal(results["acme/two"].ok, true)
+})
+
+test("sync push and pull use injected fetch", async () => {
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-sync-"))
+  process.env.LIFEGUARD_HOME = dir
+  writeFileSync(join(dir, "health-opencode.json"), JSON.stringify(emptyHealth("opencode")))
+  const calls = []
+  try {
+    const pushed = await pushHealth({
+      url: "https://sync.example.com",
+      token: "secret",
+      machineID: "laptop",
+      harness: "opencode",
+      fetchImpl: async (url, options) => { calls.push([url, options]); return { ok: true, status: 202 } },
+    })
+    assert.equal(pushed.ok, true)
+    assert.match(calls[0][1].headers.Authorization, /^Bearer /)
+
+    const pulled = await pullHealth({
+      url: "https://sync.example.com",
+      token: "secret",
+      harness: "opencode",
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ health: { version: 3, harness: "opencode", checkedAt: "2026-11-29T10:00:00.000Z", models: { "acme/one": { ok: true } } } }),
+      }),
+    })
+    assert.equal(pulled.ok, true)
+    assert.equal(pulled.models, 1)
+  } finally {
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("non-loopback dashboard requires a token", () => {
+  const previousHost = process.env.HOST
+  const previousToken = process.env.LIFEGUARD_DASHBOARD_TOKEN
+  process.env.HOST = "0.0.0.0"
+  delete process.env.LIFEGUARD_DASHBOARD_TOKEN
+  try {
+    assert.throws(() => startDashboard(), /requires LIFEGUARD_DASHBOARD_TOKEN/)
+  } finally {
+    if (previousHost === undefined) delete process.env.HOST
+    else process.env.HOST = previousHost
+    if (previousToken === undefined) delete process.env.LIFEGUARD_DASHBOARD_TOKEN
+    else process.env.LIFEGUARD_DASHBOARD_TOKEN = previousToken
+  }
 })
 
 test("HTTP helpers enforce HTTPS and attach a timeout signal", async () => {  assert.throws(() => assertSecureUrl("http://example.com/feed"), /plaintext HTTP/)

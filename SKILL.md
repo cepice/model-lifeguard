@@ -131,7 +131,14 @@ The community health feed is disabled by default. `feed --enable` opts in,
 `feed --preview` shows the sanitized payload, and `feed --publish` is the only
 step that shares it. Never enable or publish it without explicit user consent.
 The payload contains public model IDs and coarse health signals only; prompts,
-answers, keys, session IDs, project names and raw errors are stripped in code.
+answers, keys, session IDs, project names, raw timestamps and raw errors are
+stripped in code.
+
+State writes are atomic and private. Probes use an exclusive owner-aware lock.
+HTTP servers use constant-time token checks, rate limits and bounded bodies.
+Outbound calls have timeouts and reject plaintext remote endpoints that would
+carry credentials; `--allow-insecure` is an explicit exception.
+`drift --save` refuses stale catalog data unless `--force` is used.
 
 The optional `integrations/opencode` plugin records passive health from real
 session steps into the same health file. It ignores synthetic probe sessions and

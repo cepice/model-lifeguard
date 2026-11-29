@@ -291,6 +291,7 @@ async function commandDiscover(args) {
 
 async function commandStatus(args) {
   const adapter = args.harness ? get(args.harness) : detect()[0]
+  if (!adapter) console.warn("warning: no harness detected; use --harness or read a specific health file")
   const path = defaultPath(adapter?.id)
   const health = load(path)
   const report = summary(health)
@@ -351,6 +352,7 @@ async function commandChain(args) {
 async function commandDoctor(args) {
   const chain = resolveChain(args)
   const adapter = args.harness ? get(args.harness) : detect()[0]
+  if (!adapter) console.warn("warning: no harness detected; reachability checks are skipped")
   let models = []
   let catalogAvailable = true
   try {
