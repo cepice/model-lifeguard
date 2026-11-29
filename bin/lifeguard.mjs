@@ -3,7 +3,7 @@ import { existsSync } from "node:fs"
 
 import { catalog, catalogInfo, flatten, formatCost, looksFree } from "../src/catalog.mjs"
 import { discover, verdict } from "../src/discover.mjs"
-import { defaultPath, load, record, save, stale, summary } from "../src/health.mjs"
+import { defaultPath, load, record, save, stale, summary, updateHealth } from "../src/health.mjs"
 import { detect, get, known } from "../src/adapters/index.mjs"
 import { acquire, clearIfAbandoned, release } from "../src/lock.mjs"
 import { probe, tally } from "../src/probe.mjs"
@@ -25,6 +25,7 @@ import { addAlias, aliasConfigPath, aliasReport, loadAliases, removeAlias, resol
 import { defaultSyncConfig, loadSyncConfig, pullHealth, pushHealth, saveSyncConfig, syncConfigPath } from "../src/sync.mjs"
 import { chainFromOpencodeConfig } from "../src/opencode-config.mjs"
 import { startDashboard } from "../server/dashboard.mjs"
+import { safeID } from "../src/keys.mjs"
 
 const USAGE = `model-lifeguard — know what is alive, free and cheapest
 
@@ -174,12 +175,11 @@ async function commandProbe(args) {
   // plugin switches the probe session away and the verdict is meaningless.
   const useLock = args["no-lock"] !== true
   await withProbeLock(useLock, async () => {
-    const health = load(path)
-    await runProbe({ adapter, path, health, args })
+    await runProbe({ adapter, path, args })
   })
 }
 
-async function runProbe({ adapter, path, health, args }) {
+async function runProbe({ adapter, path, args }) {
   const raw = await catalog()
   const all = flatten(raw)
   const supported = await adapter.listModels()
@@ -211,13 +211,14 @@ async function runProbe({ adapter, path, health, args }) {
       const mark = result.ok === true ? "OK  " : result.ok === false ? "DEAD" : "SKIP"
       const latency = Number.isFinite(result.latencyMs) ? ` ${Math.round(result.latencyMs)}ms` : ""
       console.log(`${mark} ${key}${latency}${result.ok === true ? "" : ` (${result.reason})`}`)
-      record(health, key, result)
     },
   })
 
-  health.harness = adapter.id
-  health.checkedAt = new Date().toISOString()
-  save(path, health)
+  updateHealth(path, (latest) => {
+    for (const [key, result] of Object.entries(results)) record(latest, key, result)
+    latest.harness = adapter.id
+    latest.checkedAt = new Date().toISOString()
+  })
 
   const counts = tally(results)
   console.log(
@@ -653,6 +654,7 @@ async function commandNotify(args) {
 }
 
 async function commandSync(args) {
+  if (typeof args.harness === "string" && !safeID(args.harness)) fail("invalid harness identifier")
   const subcommand = args._[1] ?? "status"
   let config = loadSyncConfig()
 
@@ -990,6 +992,7 @@ try {
   } else if (command === "sync") {
     await commandSync(args)
   } else if (command === "dashboard") {
+    if (typeof args.harness === "string" && !safeID(args.harness)) fail("invalid harness identifier")
     startDashboard({ harness: typeof args.harness === "string" ? args.harness : undefined })
   } else if (command === "mcp") {
     startMcpServer()

@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import { defaultPath, load, record, save } from "../../src/health.mjs"
+import { defaultPath, record, updateHealth } from "../../src/health.mjs"
 import { passiveKey, passiveResult } from "../../src/passive.mjs"
 import { isLocked } from "../../src/lock.mjs"
 
@@ -52,11 +52,11 @@ export default Plugin.define({
             const result = passiveResult(message, event)
             if (!key || !result || result.ok === undefined) return
 
-            const health = load(path)
-            record(health, key, result)
-            health.harness = "opencode"
-            health.checkedAt = new Date().toISOString()
-            save(path, health)
+            updateHealth(path, (health) => {
+              record(health, key, result)
+              health.harness = "opencode"
+              health.checkedAt = new Date().toISOString()
+            })
           })
           .catch((error) => console.error(`[model-lifeguard.passive] ${String(error)}`))
       }

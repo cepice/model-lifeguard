@@ -186,9 +186,12 @@ export function createAggregator({
 }
 
 export function startAggregator(options = {}) {
-  const aggregator = createAggregator(options)
-  const port = Number(process.env.PORT ?? 8787)
   const host = process.env.HOST ?? "127.0.0.1"
+  const token = options.token ?? process.env.LIFEGUARD_AGGREGATOR_TOKEN
+  const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1"
+  if (!loopback && !token) throw new Error("non-loopback aggregator requires LIFEGUARD_AGGREGATOR_TOKEN")
+  const aggregator = createAggregator({ ...options, token })
+  const port = Number(process.env.PORT ?? 8787)
   const server = createServer(aggregator.handler)
   server.listen(port, host, () => {
     console.log(`model-lifeguard aggregator listening on http://${host}:${port}`)

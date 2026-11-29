@@ -4,13 +4,16 @@
 // offering models that have quietly expired, and every turn pays for a failed
 // request before moving on.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, readFileSync, renameSync } from "node:fs"
+import { join } from "node:path"
 import { homedir } from "node:os"
 import { appendObservation } from "./reliability.mjs"
 import { blockedUntil, quotaState, retryAfterMs } from "./quota.mjs"
+import { safeID, safeModelKey } from "./keys.mjs"
+import { atomicWrite, withFileLock } from "./fs.mjs"
 
 export function defaultPath(harness) {
+  if (harness !== undefined && harness !== null && !safeID(harness)) throw new Error("invalid harness identifier")
   const base = process.env.LIFEGUARD_HOME ?? join(homedir(), ".model-lifeguard")
   return join(base, harness ? `health-${harness}.json` : "health.json")
 }
@@ -30,13 +33,26 @@ export function load(path) {
       models: raw?.models ?? {},
     }
   } catch (error) {
-    throw new Error(`could not read ${path}: ${error.message}`)
+    try {
+      renameSync(path, `${path}.broken-${Date.now()}`)
+    } catch {
+      // Keep the original file if it cannot be moved.
+    }
+    return emptyHealth()
   }
 }
 
 export function save(path, health) {
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify(health, null, 2))
+  atomicWrite(path, JSON.stringify(health, null, 2))
+}
+
+export function updateHealth(path, update) {
+  return withFileLock(path, () => {
+    const health = load(path)
+    update(health)
+    save(path, health)
+    return health
+  })
 }
 
 /**
@@ -44,7 +60,7 @@ export function save(path, health) {
  * previous verdict is kept — otherwise one timeout would disable a good model.
  */
 export function record(health, key, result) {
-  if (result.ok === undefined) return health
+  if (result.ok === undefined || !safeModelKey(key)) return health
   const previous = health.models[key] ?? {}
   const at = new Date().toISOString()
   const observed = appendObservation(previous, result, at)

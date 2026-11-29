@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { classifyText, looksAnswered } from "../src/errors.mjs"
-import { record, isDead, stale, summary, emptyHealth } from "../src/health.mjs"
+import { record, isDead, stale, summary, emptyHealth, defaultPath, updateHealth } from "../src/health.mjs"
 import { discover } from "../src/discover.mjs"
 import { catalog, catalogCachePath, catalogInfo, flatten, looksFree } from "../src/catalog.mjs"
 import { tally } from "../src/probe.mjs"
@@ -16,7 +16,7 @@ import { shadow } from "../src/shadow.mjs"
 import { handleRequest, TOOLS, RESOURCES, PROMPTS } from "../src/mcp.mjs"
 import { formatDriftNotification, formatHealthNotification, sendNtfy, sendWebhook, sendNotification, sendDesktop } from "../src/notify.mjs"
 import { buildFeed, defaultFeedConfig, feedSummary, loadFeedConfig, mergeFeed, publishFeed, reasonCategory, sanitizeFeedPayload, saveFeedConfig } from "../src/feed.mjs"
-import { createAggregator } from "../server/aggregator.mjs"
+import { createAggregator, startAggregator } from "../server/aggregator.mjs"
 import { passiveKey, passiveResult } from "../src/passive.mjs"
 import { addAccount, defaultAccountConfig, listAccounts, loadAccountConfig, recordAccountStatus, removeAccount, saveAccountConfig, selectAccount } from "../src/accounts.mjs"
 import { fetchGenericQuota, fetchOpenRouterQuota, normalizeQuota } from "../src/provider-quota.mjs"
@@ -29,7 +29,7 @@ import { createDashboard } from "../server/dashboard.mjs"
 import { checkBearer, checkSecret } from "../src/auth.mjs"
 import { acquire, clearIfAbandoned, isLocked, lockPath, release } from "../src/lock.mjs"
 import { createServer } from "node:http"
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -1224,6 +1224,45 @@ test("composite action passes inputs through env and invokes the source script",
   assert.match(action, /node "\$ACTION_PATH\/bin\/lifeguard\.mjs"/)
   assert.equal(action.includes("${{ inputs.args }}'"), false)
 })
+test("health paths reject traversal and updates are atomic", async () => {
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-health-"))
+  process.env.LIFEGUARD_HOME = dir
+  try {
+    assert.throws(() => defaultPath("../../../tmp/x"), /invalid harness/)
+    const path = join(dir, "health-test.json")
+    updateHealth(path, (health) => record(health, "acme/one", { ok: true, reason: "ok" }))
+    updateHealth(path, (health) => record(health, "acme/two", { ok: false, reason: "status-429" }))
+    const loaded = JSON.parse(readFileSync(path, "utf8"))
+    assert.deepEqual(Object.keys(loaded.models), ["acme/one", "acme/two"])
+    assert.equal(readdirSync(dir).some((name) => name.includes(".tmp-")), false)
+
+    writeFileSync(path, "{broken")
+    const recovered = updateHealth(path, (health) => record(health, "acme/three", { ok: true }))
+    assert.deepEqual(Object.keys(recovered.models), ["acme/three"])
+    assert.ok(readdirSync(dir).some((name) => name.includes(".broken-")))
+  } finally {
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("aggregator refuses a non-loopback bind without a token", () => {
+  const previousHost = process.env.HOST
+  const previousToken = process.env.LIFEGUARD_AGGREGATOR_TOKEN
+  process.env.HOST = "0.0.0.0"
+  delete process.env.LIFEGUARD_AGGREGATOR_TOKEN
+  try {
+    assert.throws(() => startAggregator(), /requires LIFEGUARD_AGGREGATOR_TOKEN/)
+  } finally {
+    if (previousHost === undefined) delete process.env.HOST
+    else process.env.HOST = previousHost
+    if (previousToken === undefined) delete process.env.LIFEGUARD_AGGREGATOR_TOKEN
+    else process.env.LIFEGUARD_AGGREGATOR_TOKEN = previousToken
+  }
+})
+
 test("dashboard serves HTML and a read-only overview", async () => {
   const previousHome = process.env.LIFEGUARD_HOME
   const dir = mkdtempSync(join(tmpdir(), "lifeguard-dashboard-"))
