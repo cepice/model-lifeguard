@@ -14,6 +14,7 @@ import { aliasConfigPath, aliasReport, loadAliases } from "../src/aliases.mjs"
 import { policyPath, loadPolicy } from "../src/policy.mjs"
 import { listAccounts, loadAccountConfig, loadSyncConfig } from "../src/sync-views.mjs"
 import { compareSnapshots, loadSnapshot, makeSnapshot } from "../src/drift.mjs"
+import { checkBearer, checkSecret } from "../src/auth.mjs"
 
 const HTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -152,19 +153,18 @@ async function overview({ harness, chain, catalogOptions = {} }) {
   }
 }
 
-export function createDashboard({ harness = "opencode", token, catalogOptions } = {}) {
+export function createDashboard({ harness = "opencode", token, catalogOptions, allowQueryToken = false } = {}) {
   const chain = chainFromOpencodeConfig()
   const handler = async (request, response) => {
+    const url = new URL(request.url ?? "/", "http://localhost")
     if (token) {
-      const supplied = request.headers.authorization === `Bearer ${token}`
-        ? token
-        : new URL(request.url ?? "/", "http://localhost").searchParams.get("token")
-      if (supplied !== token) {
+      const headerOk = checkBearer(request.headers.authorization, token)
+      const queryOk = allowQueryToken && checkSecret(url.searchParams.get("token"), token)
+      if (!headerOk && !queryOk) {
         send(response, 401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" })
         return
       }
     }
-    const url = new URL(request.url ?? "/", "http://localhost")
     if (request.method !== "GET") {
       send(response, 405, { error: "method not allowed" })
       return
@@ -194,7 +194,7 @@ export function startDashboard({ harness, token = process.env.LIFEGUARD_DASHBOAR
   const host = process.env.HOST ?? "127.0.0.1"
   const port = Number(process.env.PORT ?? 8788)
   if (!isLoopback(host) && !token) throw new Error("non-loopback dashboard requires LIFEGUARD_DASHBOARD_TOKEN")
-  const server = createServer(createDashboard({ harness, token }))
+  const server = createServer(createDashboard({ harness, token, allowQueryToken: isLoopback(host) }))
   server.listen(port, host, () => console.log(`model-lifeguard dashboard on http://${host}:${port}`))
   return server
 }

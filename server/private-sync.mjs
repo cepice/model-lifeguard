@@ -7,6 +7,7 @@ import { createServer } from "node:http"
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { mergeHealth } from "../src/sync.mjs"
+import { checkBearer } from "../src/auth.mjs"
 
 function send(response, status, body, headers = {}) {
   response.writeHead(status, {
@@ -64,7 +65,7 @@ export function createPrivateSync({ file, token = process.env.LIFEGUARD_SYNC_TOK
   }
 
   const handler = async (request, response) => {
-    if (request.headers.authorization !== `Bearer ${token}`) {
+    if (!checkBearer(request.headers.authorization, token)) {
       stats.rejected++
       send(response, 401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" })
       return

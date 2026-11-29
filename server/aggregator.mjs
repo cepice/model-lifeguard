@@ -8,6 +8,7 @@ import { createServer } from "node:http"
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import { mergeFeed, sanitizeFeedPayload } from "../src/feed.mjs"
+import { checkBearer } from "../src/auth.mjs"
 
 const DEFAULT_MAX_BYTES = 256 * 1024
 
@@ -128,13 +129,10 @@ export function createAggregator({
       return
     }
 
-    if (token) {
-      const expected = `Bearer ${token}`
-      if (request.headers.authorization !== expected) {
-        stats.rejected++
-        send(response, 401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" })
-        return
-      }
+    if (token && !checkBearer(request.headers.authorization, token)) {
+      stats.rejected++
+      send(response, 401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" })
+      return
     }
 
     if (request.method === "POST" && url.pathname === "/v1/feeds") {

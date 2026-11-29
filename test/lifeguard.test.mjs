@@ -26,6 +26,7 @@ import { addAlias, defaultAliases, loadAliases, resolveAlias, saveAliases } from
 import { defaultSyncConfig, loadSyncConfig, mergeHealth, saveSyncConfig } from "../src/sync.mjs"
 import { createPrivateSync } from "../server/private-sync.mjs"
 import { createDashboard } from "../server/dashboard.mjs"
+import { checkBearer, checkSecret } from "../src/auth.mjs"
 import { createServer } from "node:http"
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -1229,6 +1230,7 @@ test("dashboard token protects the API", async () => {
   const server = createServer(createDashboard({
     harness: "test",
     token: "secret",
+    allowQueryToken: true,
     catalogOptions: { force: true, fetchImpl: fakeCatalogFetch },
   }))
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
@@ -1265,6 +1267,37 @@ test("dashboard returns 200 with a partial overview when the catalog is unavaila
     const html = await (await fetch(base)).text()
     assert.match(html, /catalog-banner/)
     assert.match(html, /Katalog nedostupný/)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("bearer comparison accepts the token and rejects wrong schemes", () => {
+  assert.equal(checkBearer("Bearer correct-token", "correct-token"), true)
+  assert.equal(checkBearer("Bearer wrong-token", "correct-token"), false)
+  assert.equal(checkBearer("Basic correct-token", "correct-token"), false)
+  assert.equal(checkBearer(undefined, "correct-token"), false)
+  assert.equal(checkSecret("a", "a-very-different-length-secret"), false)
+})
+
+test("dashboard query token is allowed only when explicitly enabled", async () => {
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-dashboard-"))
+  process.env.LIFEGUARD_HOME = dir
+  const server = createServer(createDashboard({
+    harness: "test",
+    token: "secret",
+    allowQueryToken: false,
+    catalogOptions: { force: true, fetchImpl: fakeCatalogFetch },
+  }))
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    assert.equal((await fetch(`${base}/api/overview?token=secret`)).status, 401)
+    assert.equal((await fetch(`${base}/api/overview`, { headers: { Authorization: "Bearer secret" } })).status, 200)
   } finally {
     await new Promise((resolve) => server.close(resolve))
     if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
