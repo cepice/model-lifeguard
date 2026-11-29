@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path"
 import { mergeFeed, sanitizeFeedPayload } from "../src/feed.mjs"
 import { checkBearer } from "../src/auth.mjs"
+import { createRateLimiter } from "../src/rate-limit.mjs"
 
 const DEFAULT_MAX_BYTES = 256 * 1024
 
@@ -18,6 +19,7 @@ function send(response, status, body, headers = {}) {
     "Content-Type": "application/json; charset=utf-8",
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
     ...headers,
   })
   response.end(text)
@@ -41,8 +43,8 @@ function readBody(request, maxBytes) {
     request.on("data", (chunk) => {
       size += chunk.length
       if (size > maxBytes) {
+        request.resume()
         reject(Object.assign(new Error("payload too large"), { status: 413 }))
-        request.destroy()
         return
       }
       chunks.push(chunk)
@@ -59,7 +61,8 @@ function queryModels(store, params) {
   const region = params.get("region")
   const ok = params.get("ok")
   const minSamples = Number(params.get("minSamples") ?? 0)
-  const limit = Math.max(1, Math.min(500, Number(params.get("limit") ?? 200)))
+  const requestedLimit = Number(params.get("limit") ?? 200)
+  const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(500, Math.floor(requestedLimit))) : 200
 
   const models = store.models.filter((entry) => {
     if (provider && entry.providerID !== provider) return false
@@ -84,7 +87,7 @@ export function createAggregator({
 } = {}) {
   let store = loadStore(file)
   const stats = { startedAt: now(), accepted: 0, rejected: 0, requests: 0 }
-  const buckets = new Map()
+  const limiter = createRateLimiter({ limit: rateLimit })
 
   const persist = () => {
     if (!file) return
@@ -92,19 +95,6 @@ export function createAggregator({
     const temp = `${file}.tmp-${process.pid}`
     writeFileSync(temp, JSON.stringify(store, null, 2))
     renameSync(temp, file)
-  }
-
-  const limited = (request) => {
-    if (rateLimit <= 0) return false
-    const key = request.socket.remoteAddress ?? "unknown"
-    const current = buckets.get(key)
-    const at = Date.now()
-    if (!current || current.resetAt <= at) {
-      buckets.set(key, { count: 1, resetAt: at + 60_000 })
-      return false
-    }
-    current.count++
-    return current.count > rateLimit
   }
 
   const handler = async (request, response) => {
@@ -118,14 +108,13 @@ export function createAggregator({
       response.end()
       return
     }
-    if (limited(request)) {
-      send(response, 429, { error: "rate limited" }, { "Retry-After": "60" })
-      return
-    }
-
     const url = new URL(request.url ?? "/", "http://localhost")
     if (request.method === "GET" && url.pathname === "/health") {
       send(response, 200, { ok: true, models: store.models.length, ...stats })
+      return
+    }
+    if (limiter.check(request.socket.remoteAddress ?? "unknown")) {
+      send(response, 429, { error: "rate limited" }, { "Retry-After": "60" })
       return
     }
 

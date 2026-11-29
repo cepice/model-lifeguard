@@ -27,6 +27,7 @@ import { defaultSyncConfig, loadSyncConfig, mergeHealth, saveSyncConfig } from "
 import { createPrivateSync } from "../server/private-sync.mjs"
 import { createDashboard } from "../server/dashboard.mjs"
 import { checkBearer, checkSecret } from "../src/auth.mjs"
+import { createRateLimiter } from "../src/rate-limit.mjs"
 import { acquire, clearIfAbandoned, isLocked, lockPath, release } from "../src/lock.mjs"
 import { createServer } from "node:http"
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
@@ -1165,6 +1166,47 @@ test("sync config stores machine identity but no endpoint or token", () => {
   }
 })
 
+test("rate limiter expires buckets and caps concurrency", () => {
+  const limiter = createRateLimiter({ limit: 2, windowMs: 10, maxBuckets: 2 })
+  assert.equal(limiter.check("a"), false)
+  assert.equal(limiter.check("a"), false)
+  assert.equal(limiter.check("a"), true)
+  assert.equal(limiter.check("b"), false)
+  assert.equal(limiter.check("c"), false)
+  assert.ok(limiter.size() <= 2)
+})
+
+test("aggregator rejects oversized bodies without killing the server", async () => {
+  const aggregator = createAggregator({ maxBytes: 32, rateLimit: 0 })
+  const server = createServer(aggregator.handler)
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const response = await fetch(`${base}/v1/feeds`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ large: "x".repeat(100) }) })
+    assert.equal(response.status, 413)
+    assert.equal((await fetch(`${base}/health`)).status, 200)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test("private sync rejects non-JSON posts", async () => {
+  const sync = createPrivateSync({ token: "secret", rateLimit: 0 })
+  const server = createServer(sync.handler)
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const response = await fetch(`${base}/v1/private/health?harness=opencode`, {
+      method: "POST",
+      headers: { Authorization: "Bearer secret", "Content-Type": "text/plain" },
+      body: "{}",
+    })
+    assert.equal(response.status, 415)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
 test("private sync server requires a token and merges pushed health", async () => {
   const dir = mkdtempSync(join(tmpdir(), "lifeguard-private-sync-"))
   const file = join(dir, "store.json")
@@ -1268,7 +1310,7 @@ test("dashboard serves HTML and a read-only overview", async () => {
   const dir = mkdtempSync(join(tmpdir(), "lifeguard-dashboard-"))
   process.env.LIFEGUARD_HOME = dir
   const health = emptyHealth("test")
-  health.models["acme/one"] = { ok: true, checkedAt: "2026-11-29T10:00:00.000Z" }
+  health.models["acme/one"] = { ok: true, checkedAt: "2026-11-29T10:00:00.000Z", detail: "private-provider-detail" }
   const { save } = await import("../src/health.mjs")
   save(join(dir, "health-test.json"), health)
   const server = createServer(createDashboard({
@@ -1287,6 +1329,7 @@ test("dashboard serves HTML and a read-only overview", async () => {
     assert.ok(Array.isArray(overview.doctor.issues))
     assert.equal(overview.catalog.available, true)
     assert.equal(overview.catalog.stale, false)
+    assert.equal(JSON.stringify(overview).includes("private-provider-detail"), false)
   } finally {
     await new Promise((resolve) => server.close(resolve))
     if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
@@ -1308,8 +1351,14 @@ test("dashboard token protects the API", async () => {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   const base = `http://127.0.0.1:${server.address().port}`
   try {
-    assert.equal((await fetch(`${base}/api/overview`)).status, 401)
-    assert.equal((await fetch(`${base}/api/overview?token=secret`)).status, 200)
+    const denied = await fetch(`${base}/api/overview`)
+    assert.equal(denied.status, 401)
+    assert.match(denied.headers.get("content-type"), /^application\/json/)
+    assert.equal(denied.headers.get("www-authenticate"), "Bearer")
+    const allowed = await fetch(`${base}/api/overview?token=secret`)
+    assert.equal(allowed.status, 200)
+    assert.equal(allowed.headers.get("referrer-policy"), "no-referrer")
+    assert.match(allowed.headers.get("content-security-policy"), /default-src 'self'/)
   } finally {
     await new Promise((resolve) => server.close(resolve))
     if (previousHome === undefined) delete process.env.LIFEGUARD_HOME

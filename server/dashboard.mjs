@@ -65,8 +65,8 @@ async function load(){
     const d=await r.json();
     document.getElementById('error').textContent='';
     const banner=document.getElementById('catalog-banner');
-    if(d.catalog.available){banner.hidden=true}
-    else{banner.hidden=false;banner.textContent='Katalog nedostupný'+(d.catalog.fetchedAt?' — data ze dne '+d.catalog.fetchedAt:' — žádná data')}
+    if(d.catalog.available&&!d.catalog.stale){banner.hidden=true}
+    else{banner.hidden=false;banner.textContent=d.catalog.available?'Katalog zastaralý — data ze dne '+d.catalog.fetchedAt:'Katalog nedostupný'+(d.catalog.fetchedAt?' — data ze dne '+d.catalog.fetchedAt:' — žádná data')}
     const s=d.health.summary;
     const cards=document.getElementById('cards');cards.replaceChildren();
     [['Recorded',s.total],['Alive',s.alive.length],['Dead',s.dead.length],['Cooling down',s.blocked.length],['Chain',d.chain.length],['Policy',d.policy.enabled?'active':'default']]
@@ -98,8 +98,15 @@ function isLoopback(host) {
   return host === "127.0.0.1" || host === "localhost" || host === "::1"
 }
 
-function send(response, status, body, type = "application/json") {
-  response.writeHead(status, { "Content-Type": `${type}; charset=utf-8`, "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" })
+function send(response, status, body, headers = {}) {
+  response.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
+    ...headers,
+  })
   response.end(typeof body === "string" ? body : JSON.stringify(body))
 }
 
@@ -136,18 +143,30 @@ async function overview({ harness, chain, catalogOptions = {} }) {
     ? compareSnapshots(previous, makeSnapshot(models))
     : { previousAt: null, counts: { added: 0, removed: 0, changed: 0 }, skipped: "catalog unavailable" }
 
+  const publicModels = Object.fromEntries(
+    Object.entries(health.models).map(([key, entry]) => [key, {
+      ok: entry.ok,
+      reason: entry.reason ?? null,
+      checkedAt: entry.checkedAt ?? null,
+      ...(Number.isFinite(entry.latencyMs) ? { latencyMs: entry.latencyMs } : {}),
+      ...(entry.quota ? { quota: entry.quota } : {}),
+    }]),
+  )
+  const accounts = listAccounts(loadAccountConfig()).map(({ providerID, id, configured }) => ({ providerID, id, configured }))
+  const sync = loadSyncConfig()
+
   return {
     generatedAt: new Date().toISOString(),
     harness,
     chain,
     catalog: catalogState,
-    health: { summary: summary(health), models: health.models },
+    health: { summary: summary(health), models: publicModels },
     reliability: reliabilityReport(health).slice(0, 20),
     doctor: report,
     aliasIssues: catalogState.available && aliases ? aliasReport(chain, { models, aliases }) : [],
     drift: { previousAt: drift.previousAt ?? null, counts: drift.counts, skipped: drift.skipped ?? null },
-    accounts: listAccounts(loadAccountConfig()),
-    sync: loadSyncConfig(),
+    accounts,
+    sync: { harnesses: sync.harnesses },
     policy: { enabled: Boolean(policy), rules: policy ?? {} },
     catalogSize: byKey.size,
   }
@@ -170,7 +189,7 @@ export function createDashboard({ harness = "opencode", token, catalogOptions, a
       return
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
-      send(response, 200, HTML, "text/html")
+      send(response, 200, HTML, { "Content-Type": "text/html; charset=utf-8" })
       return
     }
     try {

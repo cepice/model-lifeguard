@@ -9,12 +9,14 @@ import { dirname } from "node:path"
 import { mergeHealth } from "../src/sync.mjs"
 import { checkBearer } from "../src/auth.mjs"
 import { safeID } from "../src/keys.mjs"
+import { createRateLimiter } from "../src/rate-limit.mjs"
 
 function send(response, status, body, headers = {}) {
   response.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
     ...headers,
   })
   response.end(JSON.stringify(body))
@@ -43,8 +45,8 @@ function readBody(request, maxBytes) {
     request.on("data", (chunk) => {
       size += chunk.length
       if (size > maxBytes) {
+        request.resume()
         reject(Object.assign(new Error("payload too large"), { status: 413 }))
-        request.destroy()
         return
       }
       chunks.push(chunk)
@@ -54,10 +56,11 @@ function readBody(request, maxBytes) {
   })
 }
 
-export function createPrivateSync({ file, token = process.env.LIFEGUARD_SYNC_TOKEN, maxBytes = 2 * 1024 * 1024 } = {}) {
+export function createPrivateSync({ file, token = process.env.LIFEGUARD_SYNC_TOKEN, maxBytes = 2 * 1024 * 1024, rateLimit = 60 } = {}) {
   if (!token) throw new Error("private sync requires LIFEGUARD_SYNC_TOKEN")
   let store = loadStore(file)
   const stats = { startedAt: new Date().toISOString(), pushes: 0, pulls: 0, rejected: 0 }
+  const limiter = createRateLimiter({ limit: rateLimit })
 
   const persist = () => {
     if (!file) return
@@ -68,6 +71,10 @@ export function createPrivateSync({ file, token = process.env.LIFEGUARD_SYNC_TOK
   }
 
   const handler = async (request, response) => {
+    if (limiter.check(request.socket.remoteAddress ?? "unknown")) {
+      send(response, 429, { error: "rate limited" }, { "Retry-After": "60" })
+      return
+    }
     if (!checkBearer(request.headers.authorization, token)) {
       stats.rejected++
       send(response, 401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" })
@@ -81,6 +88,10 @@ export function createPrivateSync({ file, token = process.env.LIFEGUARD_SYNC_TOK
     }
 
     if (request.method === "POST" && url.pathname === "/v1/private/health") {
+      if (!/^application\/json\b/i.test(request.headers["content-type"] ?? "")) {
+        send(response, 415, { error: "content-type must be application/json" })
+        return
+      }
       try {
         const raw = JSON.parse(await readBody(request, maxBytes))
         const machineID = safeID(raw?.machineID)
