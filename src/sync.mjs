@@ -4,11 +4,12 @@
 // machines the user explicitly trusts. Endpoint and token are supplied at run
 // time and never stored in sync.json.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { homedir } from "node:os"
 import { defaultPath, load, save } from "./health.mjs"
 import { safeID, safeModelKey } from "./keys.mjs"
+import { atomicWrite } from "./fs.mjs"
 
 function baseDir() {
   return process.env.LIFEGUARD_HOME ?? join(homedir(), ".model-lifeguard")
@@ -42,8 +43,7 @@ export function saveSyncConfig(config, path = syncConfigPath()) {
     version: 1,
     harnesses: Array.isArray(config.harnesses) ? config.harnesses.filter((entry) => safeID(entry)) : [],
   }
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify(next, null, 2))
+  atomicWrite(path, JSON.stringify(next, null, 2))
   return next
 }
 

@@ -4,10 +4,11 @@
 // signals only: no prompts, answers, API keys, session IDs, project names, exact
 // latency or raw provider error bodies.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { homedir } from "node:os"
 import { quotaState } from "./quota.mjs"
+import { atomicWrite } from "./fs.mjs"
 
 const FEED_VERSION = 1
 const SCHEMA = "model-lifeguard.feed/v1"
@@ -49,8 +50,7 @@ export function saveFeedConfig(config, path = feedConfigPath()) {
     enabled: config.enabled === true,
     region: safeRegion(config.region),
   }
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify(next, null, 2))
+  atomicWrite(path, JSON.stringify(next, null, 2))
   return next
 }
 
@@ -156,8 +156,7 @@ export function buildFeed(health, config = loadFeedConfig(), now = new Date().to
 }
 
 export function writeFeed(payload, path) {
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify(payload, null, 2))
+  atomicWrite(path, JSON.stringify(payload, null, 2))
   return path
 }
 

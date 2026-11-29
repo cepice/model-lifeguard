@@ -4,9 +4,10 @@
 // and environment-variable names. The pool picks a usable account before a model
 // fallback has to happen.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { homedir } from "node:os"
+import { atomicWrite } from "./fs.mjs"
 
 function baseDir() {
   return process.env.LIFEGUARD_HOME ?? join(homedir(), ".model-lifeguard")
@@ -38,8 +39,7 @@ function readJson(path, fallback) {
 }
 
 function writeJson(path, value) {
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify(value, null, 2))
+  atomicWrite(path, JSON.stringify(value, null, 2))
 }
 
 export function loadAccountConfig(path = accountConfigPath()) {

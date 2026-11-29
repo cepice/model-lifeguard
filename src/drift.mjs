@@ -4,9 +4,10 @@
 // window shrinks. Comparing a fresh catalog with the last snapshot turns those
 // silent changes into a report.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { homedir } from "node:os"
+import { atomicWrite } from "./fs.mjs"
 
 const SNAPSHOT_VERSION = 1
 
@@ -42,8 +43,7 @@ export function loadSnapshot(path = snapshotPath()) {
 }
 
 export function saveSnapshot(snapshot, path = snapshotPath()) {
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify(snapshot, null, 2))
+  atomicWrite(path, JSON.stringify(snapshot, null, 2))
 }
 
 function percentChange(before, after) {

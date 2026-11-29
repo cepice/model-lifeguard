@@ -5,9 +5,10 @@
 // lets the same probe and the same cost comparison work for OpenCode, Codex,
 // [CC] or anything else that speaks to the same providers.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { homedir } from "node:os"
+import { atomicWrite } from "./fs.mjs"
 
 const CATALOG_URL = "https://models.dev/api.json"
 const CACHE_TTL_MS = 6 * 60 * 60_000
@@ -48,10 +49,7 @@ function readDiskCache(path = catalogCachePath()) {
 }
 
 function writeDiskCache(data, at, path = catalogCachePath()) {
-  mkdirSync(dirname(path), { recursive: true })
-  const temp = `${path}.tmp-${process.pid}`
-  writeFileSync(temp, JSON.stringify({ version: 1, fetchedAt: new Date(at).toISOString(), data }))
-  renameSync(temp, path)
+  atomicWrite(path, JSON.stringify({ version: 1, fetchedAt: new Date(at).toISOString(), data }))
 }
 
 function setInfo(next) {

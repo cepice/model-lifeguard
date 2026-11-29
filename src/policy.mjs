@@ -5,9 +5,10 @@
 // rule cannot mean one thing in a report and another in routing.
 
 import { looksFree } from "./catalog.mjs"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { homedir } from "node:os"
+import { atomicWrite } from "./fs.mjs"
 
 export function defaultPolicy() {
   return {
@@ -41,8 +42,7 @@ export function loadPolicy(path = policyPath()) {
 
 export function savePolicy(policy, path = policyPath()) {
   const next = { ...defaultPolicy(), ...policy, version: 1 }
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, JSON.stringify(next, null, 2))
+  atomicWrite(path, JSON.stringify(next, null, 2))
   return next
 }
 
