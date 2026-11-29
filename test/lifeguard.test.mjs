@@ -172,8 +172,25 @@ test("catalog fetch failure falls back to stale disk data", async () => {
   }
 })
 
-test("catalog failure without cache throws catalog-unavailable", async () => {
+test("injected catalog fetch never calls global fetch", async () => {
   const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-catalog-"))
+  process.env.LIFEGUARD_HOME = dir
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => { throw new Error("network disabled") }
+  try {
+    const raw = await catalog({ force: true, fetchImpl: fakeCatalogFetch })
+    assert.deepEqual(raw, fakeCatalog)
+    assert.equal(catalogInfo().source, "network")
+  } finally {
+    globalThis.fetch = originalFetch
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("catalog failure without cache throws catalog-unavailable", async () => {  const previousHome = process.env.LIFEGUARD_HOME
   const dir = mkdtempSync(join(tmpdir(), "lifeguard-catalog-"))
   process.env.LIFEGUARD_HOME = dir
   try {
