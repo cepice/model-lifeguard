@@ -124,14 +124,31 @@ function parseArgs(argv) {
 }
 
 function fail(message) {
-  console.error(`lifeguard: ${message}`)
-  process.exit(1)
+  throw new Error(String(message))
 }
 
 function warnStaleCatalog() {
   const current = catalogInfo()
   if (current.available && current.stale) {
     console.warn(`warning: using stale catalog data from ${current.fetchedAt ?? "unknown date"}`)
+  }
+}
+
+async function withProbeLock(useLock, action) {
+  let owner
+  if (useLock) {
+    clearIfAbandoned()
+    try {
+      owner = acquire()
+    } catch (error) {
+      if (error?.code === "EEXIST") fail("another lifeguard probe is already running")
+      throw error
+    }
+  }
+  try {
+    return await action()
+  } finally {
+    if (useLock) release(undefined, owner)
   }
 }
 
@@ -152,21 +169,14 @@ function pickAdapter(args) {
 async function commandProbe(args) {
   const adapter = pickAdapter(args)
   const path = defaultPath(adapter.id)
-  const health = load(path)
 
   // Hold cooperating fallback plugins off for the whole run. Without this a
   // plugin switches the probe session away and the verdict is meaningless.
   const useLock = args["no-lock"] !== true
-  if (useLock) {
-    clearIfAbandoned()
-    acquire()
-  }
-
-  try {
+  await withProbeLock(useLock, async () => {
+    const health = load(path)
     await runProbe({ adapter, path, health, args })
-  } finally {
-    if (useLock) release()
-  }
+  })
 }
 
 async function runProbe({ adapter, path, health, args }) {
@@ -397,15 +407,10 @@ async function commandCanary(args) {
   const models = flatten(await catalog())
   const byKey = new Map(models.map((model) => [model.key, model]))
   const path = defaultPath(adapter.id)
-  const health = load(path)
-
   const useLock = args["no-lock"] !== true
-  if (useLock) {
-    clearIfAbandoned()
-    acquire()
-  }
 
-  try {
+  await withProbeLock(useLock, async () => {
+    const health = load(path)
     for (const key of keys) {
       const slash = key.indexOf("/")
       const model = byKey.get(key) ?? {
@@ -440,9 +445,7 @@ async function commandCanary(args) {
       if (args.json) console.log(JSON.stringify(report, null, 2))
     }
     save(path, health)
-  } finally {
-    if (useLock) release()
-  }
+  })
 }
 
 async function commandBenchmark(args) {
@@ -464,14 +467,10 @@ async function commandBenchmark(args) {
   }
 
   const path = defaultPath(adapter.id)
-  const health = load(path)
   const useLock = args["no-lock"] !== true
-  if (useLock) {
-    clearIfAbandoned()
-    acquire()
-  }
 
-  try {
+  await withProbeLock(useLock, async () => {
+    const health = load(path)
     console.log(`benchmark ${key} (${pack}) through ${adapter.id}`)
     const report = await runBenchmark({
       adapter,
@@ -496,9 +495,7 @@ async function commandBenchmark(args) {
     }
     console.log(`score: ${report.score}/100 (${report.earned}/${report.possible})`)
     if (args.json) console.log(JSON.stringify(report, null, 2))
-  } finally {
-    if (useLock) release()
-  }
+  })
 }
 
 async function commandExplain(args) {
@@ -586,11 +583,7 @@ async function commandShadow(args) {
     const byKey = new Map(models.map((model) => [model.key, model]))
     const results = []
     const useLock = args["no-lock"] !== true
-    if (useLock) {
-      clearIfAbandoned()
-      acquire()
-    }
-    try {
+    await withProbeLock(useLock, async () => {
       for (const key of keys) {
         const model = byKey.get(key)
         if (!model) continue
@@ -600,9 +593,7 @@ async function commandShadow(args) {
         console.log(`${result.ok === true ? "OK  " : result.ok === false ? "DEAD" : "SKIP"} ${key}${result.ok === false ? ` (${result.reason})` : ""}`)
         if (result.ok === true) break
       }
-    } finally {
-      if (useLock) release()
-    }
+    })
     report.probe = {
       tested: results.length,
       firstWorking: results.find((entry) => entry.ok === true)?.key ?? null,
@@ -1008,8 +999,9 @@ try {
     commandChain(args)
   } else {
     console.log(USAGE)
-    process.exit(1)
+    process.exitCode = 1
   }
 } catch (error) {
-  fail(String(error?.message ?? error))
+  console.error(`lifeguard: ${String(error?.message ?? error)}`)
+  process.exitCode = 1
 }

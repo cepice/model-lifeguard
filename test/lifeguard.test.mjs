@@ -27,6 +27,7 @@ import { defaultSyncConfig, loadSyncConfig, mergeHealth, saveSyncConfig } from "
 import { createPrivateSync } from "../server/private-sync.mjs"
 import { createDashboard } from "../server/dashboard.mjs"
 import { checkBearer, checkSecret } from "../src/auth.mjs"
+import { acquire, clearIfAbandoned, isLocked, lockPath, release } from "../src/lock.mjs"
 import { createServer } from "node:http"
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -1315,8 +1316,41 @@ test("bearer comparison accepts the token and rejects wrong schemes", () => {
   assert.equal(checkSecret("a", "a-very-different-length-secret"), false)
 })
 
-test("dashboard query token is allowed only when explicitly enabled", async () => {
-  const previousHome = process.env.LIFEGUARD_HOME
+test("probe lock is exclusive and owner-aware", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-lock-"))
+  const path = join(dir, "probe.lock")
+  try {
+    const owner = acquire(path)
+    assert.equal(isLocked(path), true)
+    assert.throws(() => acquire(path), (error) => error.code === "EEXIST")
+    assert.equal(release(path, "wrong-owner"), false)
+    assert.equal(isLocked(path), true)
+    assert.equal(release(path, owner), true)
+    assert.equal(isLocked(path), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("abandoned lock cleanup keeps live processes and removes dead ones", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-lock-"))
+  const path = join(dir, "probe.lock")
+  try {
+    const liveOwner = acquire(path)
+    assert.equal(clearIfAbandoned(0, path), false)
+    assert.equal(release(path, liveOwner), true)
+
+    const deadOwner = "dead-owner"
+    const { writeFileSync } = await import("node:fs")
+    writeFileSync(path, JSON.stringify({ pid: 999_999_999, owner: deadOwner, at: new Date().toISOString() }))
+    assert.equal(clearIfAbandoned(0, path), true)
+    assert.equal(isLocked(path), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("dashboard query token is allowed only when explicitly enabled", async () => {  const previousHome = process.env.LIFEGUARD_HOME
   const dir = mkdtempSync(join(tmpdir(), "lifeguard-dashboard-"))
   process.env.LIFEGUARD_HOME = dir
   const server = createServer(createDashboard({

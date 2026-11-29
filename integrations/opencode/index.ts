@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import { defaultPath, load, record, save } from "../../src/health.mjs"
 import { passiveKey, passiveResult } from "../../src/passive.mjs"
+import { isLocked } from "../../src/lock.mjs"
 
 /**
  * Passive health adapter for OpenCode.
@@ -33,6 +34,7 @@ export default Plugin.define({
       })) {
         const messageID = event.data?.assistantMessageID
         if (!messageID || !remember(messageID)) continue
+        if (isLocked()) continue
         const sessionID = event.data?.sessionID
         if (!sessionID) continue
 
