@@ -36,15 +36,21 @@ export function doctor({
     issues.push({ severity, code, message, fix: fix ?? null, model: model ?? null })
   }
 
-  if (!chain.length) {
-    add("error", "chain-empty", "No fallback chain is configured.")
-    return { ok: false, issues, counts: { error: 1, warn: 0, info: 0 } }
-  }
-
-  const byKey = new Map(models.map((model) => [model.key, model]))
   if (!catalogAvailable) {
     add("info", "catalog-unavailable", "skipped: catalog unavailable", "Catalog-dependent checks will run after the catalog is reachable again.")
   }
+
+  if (!chain.length) {
+    add("error", "chain-empty", "No fallback chain is configured.")
+    const counts = {
+      error: issues.filter((issue) => issue.severity === "error").length,
+      warn: issues.filter((issue) => issue.severity === "warn").length,
+      info: issues.filter((issue) => issue.severity === "info").length,
+    }
+    return { ok: false, issues, counts }
+  }
+
+  const byKey = new Map(models.map((model) => [model.key, model]))
   const providerSet = configuredProviders ? new Set(configuredProviders) : undefined
   if (!providerSet) {
     add("info", "provider-check-skipped", "skipped: provider reachability was not checked", "Pass configured providers from the harness when available.")
