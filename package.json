@@ -30,6 +30,7 @@
     "doctor": "node bin/lifeguard.mjs doctor",
     "canary": "node bin/lifeguard.mjs canary",
     "bench": "node bin/lifeguard.mjs bench",
+    "public": "node bin/lifeguard.mjs public",
     "explain": "node bin/lifeguard.mjs explain",
     "drift": "node bin/lifeguard.mjs drift",
     "shadow": "node bin/lifeguard.mjs shadow",

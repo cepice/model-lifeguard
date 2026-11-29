@@ -9,6 +9,7 @@ import { catalog, catalogInfo, flatten } from "../src/catalog.mjs"
 import { chainFromOpencodeConfig } from "../src/opencode-config.mjs"
 import { defaultPath, load, summary } from "../src/health.mjs"
 import { reliabilityReport } from "../src/reliability.mjs"
+import { qualityReport } from "../src/quality.mjs"
 import { doctor } from "../src/doctor.mjs"
 import { aliasConfigPath, aliasReport, loadAliases } from "../src/aliases.mjs"
 import { policyPath, loadPolicy } from "../src/policy.mjs"
@@ -40,6 +41,7 @@ small{color:var(--muted)}.empty{color:var(--muted);font-style:italic}
 <div class="cards" id="cards"></div>
 <section><h2>Fallback chain</h2><div id="chain"></div></section>
 <section><h2>Reliability</h2><div id="reliability"></div></section>
+<section><h2>Quality evidence</h2><div id="quality"></div></section>
 <section><h2>Dead and cooling down</h2><div id="dead"></div></section>
 <section><h2>Catalog drift</h2><div id="drift"></div></section>
 <section><h2>Accounts and policy</h2><div id="misc"></div></section>
@@ -77,6 +79,12 @@ async function load(){
     fillTable('reliability',['Score','Status','Model','Samples','p95'],d.reliability.map(r=>[
       r.score,r.status,r.key,r.samples,r.p95Ms?Math.round(r.p95Ms)+'ms':'-'
     ]),'No observations yet.');
+    fillTable('quality',['Model','Local bench','Public reference','Real tasks'],d.quality.map(q=>[
+      q.key,
+      q.localBenchmark?q.localBenchmark.score+'/100 ('+q.localBenchmark.pack+')':'-',
+      q.publicBenchmarks&&q.publicBenchmarks.matches.length?q.publicBenchmarks.matches.map(m=>m.benchmark+' '+m.score+m.unit).join(', '):'-',
+      q.realTasks.samples?q.realTasks.score+'/100 ('+q.realTasks.samples+')':'-'
+    ]),'No quality evidence yet.');
     fillTable('dead',['State','Model','Reason'],[
       ...s.dead.map(x=>[{t:'dead',c:'bad'},x.key,x.reason||'']),
       ...s.blocked.map(x=>[{t:'cooling',c:'warn'},x.key,x.reason||''])
@@ -162,6 +170,7 @@ async function overview({ harness, chain, catalogOptions = {} }) {
     catalog: catalogState,
     health: { summary: summary(health), models: publicModels },
     reliability: reliabilityReport(health).slice(0, 20),
+    quality: qualityReport(health),
     doctor: report,
     aliasIssues: catalogState.available && aliases ? aliasReport(chain, { models, aliases }) : [],
     drift: { previousAt: drift.previousAt ?? null, counts: drift.counts, skipped: drift.skipped ?? null },

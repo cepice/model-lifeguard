@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin"
-import { defaultPath, record, updateHealth } from "../../src/health.mjs"
+import { defaultPath, record, recordTask, updateHealth } from "../../src/health.mjs"
 import { passiveKey, passiveResult } from "../../src/passive.mjs"
+import { taskResult } from "../../src/task-quality.mjs"
 import { isLocked } from "../../src/lock.mjs"
 
 /**
@@ -29,14 +30,15 @@ export default Plugin.define({
 
     void (async () => {
       for await (const event of ctx.event.subscribe({
-        types: ["session.step.ended", "session.step.failed"],
+        types: ["session.step.ended", "session.step.failed", "session.idle"],
         signal: controller.signal,
       })) {
-        const messageID = event.data?.assistantMessageID
-        if (!messageID || !remember(messageID)) continue
         if (isLocked()) continue
         const sessionID = event.data?.sessionID
         if (!sessionID) continue
+        const messageID = event.type === "session.idle" ? undefined : event.data.assistantMessageID
+        const eventKey = event.type === "session.idle" ? event.id : messageID
+        if (!eventKey || !remember(eventKey)) continue
 
         queue = queue
           .then(async () => {
@@ -46,6 +48,17 @@ export default Plugin.define({
             ])
             // Synthetic probes already write their own, more controlled result.
             if (/^lifeguard probe\b/i.test(session?.title ?? "")) return
+
+            if (event.type === "session.idle") {
+              const result = taskResult({ session, messages: context, event })
+              if (!result) return
+              const { key, ...task } = result
+              updateHealth(path, (health) => {
+                recordTask(health, key, task)
+                health.harness = "opencode"
+              })
+              return
+            }
 
             const message = context.find((entry: any) => entry?.id === messageID)
             const key = passiveKey(message)

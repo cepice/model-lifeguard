@@ -5,6 +5,8 @@
 // rule cannot mean one thing in a report and another in routing.
 
 import { looksFree } from "./catalog.mjs"
+import { PUBLIC_BENCHMARKS, selectPublicScore } from "./public-benchmarks.mjs"
+import { taskReliability } from "./task-quality.mjs"
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { homedir } from "node:os"
@@ -16,6 +18,10 @@ export function defaultPolicy() {
     timezone: "UTC",
     maxMonthlyUsd: null,
     qualityFloor: null,
+    publicQualityFloor: null,
+    publicBenchmark: "swe-bench-verified-bash",
+    taskQualityFloor: null,
+    taskMinSamples: 5,
     freeOnlyHours: [],
     preferProviders: [],
     denyProviders: [],
@@ -59,6 +65,13 @@ export function savePolicy(policy, path = policyPath()) {
   const next = { ...defaultPolicy(), ...policy, version: 1 }
   if (!validTimezone(next.timezone)) throw new Error("invalid policy timezone")
   if (!validFreeHours(next.freeOnlyHours)) throw new Error("invalid policy free-only hours")
+  if (!PUBLIC_BENCHMARKS[next.publicBenchmark]) throw new Error("invalid public benchmark")
+  for (const field of ["qualityFloor", "publicQualityFloor", "taskQualityFloor"]) {
+    if (next[field] !== null && next[field] !== undefined && (!Number.isFinite(Number(next[field])) || Number(next[field]) < 0 || Number(next[field]) > 100)) {
+      throw new Error(`invalid ${field}`)
+    }
+  }
+  if (!Number.isInteger(Number(next.taskMinSamples)) || Number(next.taskMinSamples) < 1) throw new Error("invalid task minimum samples")
   atomicWrite(path, JSON.stringify(next, null, 2))
   return next
 }
@@ -130,8 +143,29 @@ export function evaluatePolicy({
   if (policy.qualityFloor !== null && policy.qualityFloor !== undefined) {
     const floor = Number(policy.qualityFloor)
     const score = health?.models?.[key]?.benchmarks?.score
-    if (!Number.isFinite(score)) add("quality-unknown", `No benchmark score is available for ${key}.`)
-    else if (score < floor) add("quality-below-floor", `Benchmark score ${score} is below the policy floor ${floor}.`)
+    if (!Number.isFinite(score)) add("quality-unknown", `No local benchmark score is available for ${key}.`)
+    else if (score < floor) add("quality-below-floor", `Local benchmark score ${score} is below the policy floor ${floor}.`)
+  }
+
+  if (policy.publicQualityFloor !== null && policy.publicQualityFloor !== undefined) {
+    const floor = Number(policy.publicQualityFloor)
+    const benchmark = policy.publicBenchmark ?? "swe-bench-verified-bash"
+    const report = health?.models?.[key]?.publicBenchmarks
+    const match = selectPublicScore(report, benchmark)
+    const fetchedAt = Date.parse(report?.fetchedAt ?? "")
+    const referenceAge = now.getTime() - fetchedAt
+    const stale = report?.stale === true || !Number.isFinite(fetchedAt) || referenceAge > 30 * 86_400_000 || referenceAge < -5 * 60_000
+    if (!match) add("public-quality-unknown", `No unambiguous ${benchmark} result is stored for ${key}.`)
+    else if (stale) add("public-quality-stale", `Public benchmark reference data for ${key} is stale.`)
+    else if (match.score < floor) add("public-quality-below-floor", `${benchmark} score ${match.score} is below the policy floor ${floor}.`)
+  }
+
+  if (policy.taskQualityFloor !== null && policy.taskQualityFloor !== undefined) {
+    const floor = Number(policy.taskQualityFloor)
+    const minSamples = Math.max(1, Number(policy.taskMinSamples ?? 5))
+    const task = taskReliability(health, key)
+    if (task.samples < minSamples) add("task-quality-unknown", `Only ${task.samples} real-task sample(s) for ${key}; ${minSamples} required.`)
+    else if (task.score < floor) add("task-quality-below-floor", `Real-task success score ${task.score} is below the policy floor ${floor}.`)
   }
 
   if (policy.maxMonthlyUsd !== null && policy.maxMonthlyUsd !== undefined && !free) {
@@ -166,6 +200,10 @@ export function policySummary(policy = defaultPolicy()) {
     timezone: policy.timezone,
     maxMonthlyUsd: policy.maxMonthlyUsd,
     qualityFloor: policy.qualityFloor,
+    publicQualityFloor: policy.publicQualityFloor,
+    publicBenchmark: policy.publicBenchmark,
+    taskQualityFloor: policy.taskQualityFloor,
+    taskMinSamples: policy.taskMinSamples,
     freeOnlyHours: policy.freeOnlyHours ?? [],
     preferProviders: policy.preferProviders ?? [],
     denyProviders: policy.denyProviders ?? [],

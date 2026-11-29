@@ -3,7 +3,7 @@ import { existsSync } from "node:fs"
 
 import { catalog, catalogInfo, flatten, formatCost, looksFree } from "../src/catalog.mjs"
 import { discover, verdict } from "../src/discover.mjs"
-import { defaultPath, load, record, save, stale, summary, updateHealth } from "../src/health.mjs"
+import { defaultPath, load, record, recordPublicBenchmarks, save, stale, summary, updateHealth } from "../src/health.mjs"
 import { detect, get, known } from "../src/adapters/index.mjs"
 import { acquire, clearIfAbandoned, release } from "../src/lock.mjs"
 import { probe, tally } from "../src/probe.mjs"
@@ -20,6 +20,8 @@ import { buildFeed, defaultFeedConfig, feedEnabled, feedSummary, loadFeedConfig,
 import { addAccount, listAccounts, loadAccountConfig, loadAccountState, recordAccountStatus, removeAccount, saveAccountState, selectAccount } from "../src/accounts.mjs"
 import { fetchProviderQuota } from "../src/provider-quota.mjs"
 import { packNames, runBenchmark, PACKS } from "../src/benchmark.mjs"
+import { PUBLIC_BENCHMARKS, comparePublicBenchmarks, formatPublicBenchmarkReport, loadPublicBenchmarks } from "../src/public-benchmarks.mjs"
+import { qualityReport } from "../src/quality.mjs"
 import { defaultPolicy, evaluatePolicy, loadPolicy, policyPath, policySummary, savePolicy } from "../src/policy.mjs"
 import { addAlias, aliasConfigPath, aliasReport, loadAliases, removeAlias, resolveAlias, saveAliases } from "../src/aliases.mjs"
 import { defaultSyncConfig, loadSyncConfig, pullHealth, pushHealth, saveSyncConfig, syncConfigPath } from "../src/sync.mjs"
@@ -35,7 +37,8 @@ Usage:
   lifeguard status    [--harness <id>] [--json]
   lifeguard doctor    [--harness <id>] [--max-attempts n] [--min-context n] [--json]
   lifeguard canary    [--harness <id>] --model <a/b> [--suite basic|agent] [--json]
-  lifeguard bench     [--harness <id>] --model <a/b> [--pack basic|reasoning|agent] [--allow-paid]
+  lifeguard bench     [--harness <id>] --model <a/b> [--pack basic|reasoning|coding|agent] [--allow-paid]
+  lifeguard public    --model <a/b> [--source id] [--benchmark-model name] [--save] [--refresh] [--json]
   lifeguard explain   [session-id] [--harness opencode] [--json]
   lifeguard drift     [--providers a,b] [--save] [--threshold n] [--json]
   lifeguard shadow    [--harness <id>] [--chain a/b,c/d] [--from a/b] [--probe] [--json]
@@ -60,7 +63,11 @@ Options:
   --limit n        probe only the first n models
   --model a/b      model to canary-test; comma separated for several
   --suite basic    canary suite: basic (text, json) or agent (+ tool call)
-  --pack name      benchmark pack: basic, reasoning or agent
+  --pack name      benchmark pack: basic, reasoning, coding or agent
+  --source id      public benchmark source (default: all)
+  --benchmark-model name  exact public leaderboard model name when automatic matching is ambiguous
+  --save           public: store the reference report in the harness health file
+  --refresh        public: bypass the public benchmark cache
   --allow-paid     benchmark: permit a paid model to be tested
   --session id     session to explain (default: OPENCODE_SESSION_ID)
   --max-attempts n retry budget used by doctor (default 10)
@@ -89,7 +96,11 @@ Options:
   --env VAR        account: environment variable holding the API key
   --endpoint url   account: custom quota endpoint for generic providers
   --max-monthly-usd n  policy: paid-model budget
-  --quality-floor n    policy: minimum benchmark score
+  --quality-floor n    policy: minimum local benchmark score
+  --public-quality-floor n  policy: minimum public benchmark score
+  --public-benchmark id    policy: swe-bench-verified-bash or livecodebench-code-generation
+  --task-quality-floor n   policy: minimum real-task success score
+  --task-min-samples n     policy: required real-task samples (default 5)
   --timezone zone      policy: IANA timezone for free-only windows
   --free-hours ranges  policy: e.g. 22:00-06:00,18:00-23:00
   --prefer-provider p  policy: preferred provider list (comma separated)
@@ -296,9 +307,10 @@ async function commandStatus(args) {
   const health = load(path)
   const report = summary(health)
   const reliability = reliabilityReport(health, { minSamples: 1 })
+  const quality = qualityReport(health)
 
   if (args.json) {
-    console.log(JSON.stringify({ path, stale: stale(health), ...report, reliability }, null, 2))
+    console.log(JSON.stringify({ path, stale: stale(health), ...report, reliability, quality }, null, 2))
     return
   }
 
@@ -321,6 +333,16 @@ async function commandStatus(args) {
       const score = entry.score === null ? "  ?" : String(entry.score).padStart(3)
       const latency = entry.p95Ms === null ? "" : `  p95 ${Math.round(entry.p95Ms)}ms`
       console.log(`  ${score}  ${entry.status.padEnd(9)} ${entry.key}  ${entry.samples} sample(s)${latency}`)
+    }
+  }
+  if (quality.length) {
+    console.log("\nquality evidence:")
+    for (const entry of quality.slice(0, 15)) {
+      const parts = []
+      if (entry.localBenchmark) parts.push(`local ${entry.localBenchmark.score}/100 (${entry.localBenchmark.pack})`)
+      for (const match of entry.publicBenchmarks?.matches ?? []) parts.push(`${match.benchmark} ${match.score}${match.unit}`)
+      if (entry.realTasks.samples) parts.push(`real tasks ${entry.realTasks.score}/100 (${entry.realTasks.samples})`)
+      console.log(`  ${entry.key} — ${parts.join(", ")}`)
     }
   }
 }
@@ -505,6 +527,49 @@ async function commandBenchmark(args) {
     console.log(`score: ${report.score}/100 (${report.earned}/${report.possible})`)
     if (args.json) console.log(JSON.stringify(report, null, 2))
   })
+}
+
+async function commandPublicBenchmarks(args) {
+  if (typeof args.model !== "string") fail("public benchmarks need --model provider/model")
+  const key = args.model
+  const slash = key.indexOf("/")
+  if (slash <= 0 || slash === key.length - 1) fail("use a provider/model reference")
+  let models = []
+  try {
+    models = flatten(await catalog())
+    warnStaleCatalog()
+  } catch (error) {
+    if (error?.code !== "catalog-unavailable") throw error
+    console.warn("warning: catalog unavailable; matching public benchmarks by model ID only")
+  }
+  const model = models.find((entry) => entry.key === key) ?? {
+    providerID: key.slice(0, slash),
+    id: key.slice(slash + 1),
+    key,
+  }
+  const data = await loadPublicBenchmarks({ force: args.refresh === true })
+  const report = comparePublicBenchmarks({
+    model,
+    data,
+    source: typeof args.source === "string" ? args.source : undefined,
+    benchmarkModel: typeof args["benchmark-model"] === "string" ? args["benchmark-model"] : undefined,
+  })
+  let savedPath = null
+  if (args.save === true) {
+    const adapter = args.harness ? get(args.harness) : detect()[0]
+    if (!adapter) fail("saving public benchmark data needs a detected harness or --harness")
+    savedPath = defaultPath(adapter.id)
+    updateHealth(savedPath, (health) => {
+      recordPublicBenchmarks(health, key, report)
+      health.harness = adapter.id
+    })
+  }
+  if (args.json) {
+    console.log(JSON.stringify({ ...report, savedPath, available: Object.keys(PUBLIC_BENCHMARKS) }, null, 2))
+  } else {
+    console.log(formatPublicBenchmarkReport(report))
+    if (savedPath) console.log(`\nsaved: ${savedPath}`)
+  }
 }
 
 async function commandExplain(args) {
@@ -780,6 +845,10 @@ async function commandPolicy(args) {
     if (typeof args.timezone === "string") policy.timezone = args.timezone
     if (typeof args["max-monthly-usd"] === "string") policy.maxMonthlyUsd = Number(args["max-monthly-usd"])
     if (typeof args["quality-floor"] === "string") policy.qualityFloor = Number(args["quality-floor"])
+    if (typeof args["public-quality-floor"] === "string") policy.publicQualityFloor = Number(args["public-quality-floor"])
+    if (typeof args["public-benchmark"] === "string") policy.publicBenchmark = args["public-benchmark"]
+    if (typeof args["task-quality-floor"] === "string") policy.taskQualityFloor = Number(args["task-quality-floor"])
+    if (typeof args["task-min-samples"] === "string") policy.taskMinSamples = Number(args["task-min-samples"])
     if (typeof args["free-hours"] === "string") {
       policy.freeOnlyHours = args["free-hours"].split(",").map((range) => {
         const [start, end] = range.trim().split("-")
@@ -996,6 +1065,8 @@ try {
     await commandCanary(args)
   } else if (command === "bench") {
     await commandBenchmark(args)
+  } else if (command === "public") {
+    await commandPublicBenchmarks(args)
   } else if (command === "explain") {
     await commandExplain(args)
   } else if (command === "drift") {

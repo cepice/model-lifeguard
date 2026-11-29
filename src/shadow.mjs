@@ -8,6 +8,8 @@ import { isDead } from "./health.mjs"
 import { quotaState, formatCountdown } from "./quota.mjs"
 import { reliability } from "./reliability.mjs"
 import { evaluatePolicy } from "./policy.mjs"
+import { taskReliability } from "./task-quality.mjs"
+import { selectPublicScore } from "./public-benchmarks.mjs"
 
 export function shadow({
   chain = [],
@@ -64,6 +66,10 @@ export function shadow({
       continue
     }
 
+    const task = taskReliability(health, key)
+    const publicScore = policy?.publicBenchmark
+      ? selectPublicScore(health?.models?.[key]?.publicBenchmarks, policy.publicBenchmark)
+      : null
     selected = {
       key,
       position,
@@ -72,6 +78,13 @@ export function shadow({
       context: model?.context ?? null,
       reliability: score.score,
       reliabilityStatus: score.status,
+      quality: {
+        localBenchmark: health?.models?.[key]?.benchmarks?.score ?? null,
+        publicBenchmark: publicScore?.benchmark ?? null,
+        publicScore: publicScore?.score ?? null,
+        taskScore: task.score,
+        taskSamples: task.samples,
+      },
     }
     break
   }
@@ -97,6 +110,12 @@ export function formatShadow(report) {
     const price = report.selected.free ? "free" : `$${report.selected.outputPerMillion}/Mtok output`
     const score = report.selected.reliability === null ? "unknown" : `${report.selected.reliability}/100`
     lines.push(`estimated: ${price}, reliability ${score}`)
+    const quality = report.selected.quality
+    const qualityParts = []
+    if (quality.localBenchmark !== null) qualityParts.push(`local bench ${quality.localBenchmark}`)
+    if (quality.publicScore !== null) qualityParts.push(`${quality.publicBenchmark} ${quality.publicScore}`)
+    if (quality.taskScore !== null) qualityParts.push(`real tasks ${quality.taskScore}/100 (${quality.taskSamples} samples)`)
+    if (qualityParts.length) lines.push(`quality: ${qualityParts.join(", ")}`)
   }
 
   if (report.skipped.length) {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { classifyText, looksAnswered } from "../src/errors.mjs"
-import { record, isDead, stale, summary, emptyHealth, defaultPath, updateHealth } from "../src/health.mjs"
+import { record, recordPublicBenchmarks, recordTask, isDead, stale, summary, emptyHealth, defaultPath, updateHealth } from "../src/health.mjs"
 import { discover } from "../src/discover.mjs"
 import { catalog, catalogCachePath, catalogInfo, flatten, looksFree } from "../src/catalog.mjs"
 import { tally, probe } from "../src/probe.mjs"
@@ -21,6 +21,9 @@ import { passiveKey, passiveResult } from "../src/passive.mjs"
 import { addAccount, defaultAccountConfig, listAccounts, loadAccountConfig, recordAccountStatus, removeAccount, saveAccountConfig, selectAccount } from "../src/accounts.mjs"
 import { fetchGenericQuota, fetchOpenRouterQuota, normalizeQuota } from "../src/provider-quota.mjs"
 import { CASES, PACKS, runBenchmark } from "../src/benchmark.mjs"
+import { PUBLIC_BENCHMARKS, comparePublicBenchmarks, loadPublicBenchmarks, publicBenchmarksCachePath, selectPublicScore } from "../src/public-benchmarks.mjs"
+import { taskReliability, taskReport, taskResult } from "../src/task-quality.mjs"
+import { qualityReport } from "../src/quality.mjs"
 import { defaultPolicy, evaluatePolicy, loadPolicy, savePolicy } from "../src/policy.mjs"
 import { addAlias, defaultAliases, loadAliases, resolveAlias, saveAliases } from "../src/aliases.mjs"
 import { defaultSyncConfig, loadSyncConfig, mergeHealth, pullHealth, pushHealth, saveSyncConfig } from "../src/sync.mjs"
@@ -565,6 +568,25 @@ test("MCP rejects an unknown tool", async () => {
   assert.equal(response.error.code, -32602)
 })
 
+test("MCP exposes public benchmark comparison without a saving tool", async () => {
+  const calls = []
+  const response = await handleRequest(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "lifeguard_public",
+        arguments: { model: "acme/one", source: "swe-bench-verified-bash", refresh: true },
+      },
+    },
+    { call: async (command, args) => { calls.push([command, args]); return { matches: [] } } },
+  )
+  assert.deepEqual(calls, [["public", ["--model", "acme/one", "--source", "swe-bench-verified-bash", "--refresh"]]])
+  assert.equal(JSON.parse(response.result.content[0].text).matches.length, 0)
+  assert.ok(!TOOLS.some((tool) => tool.name === "lifeguard_public_save"))
+})
+
 test("MCP exposes diagnostic prompts", async () => {
   const prompts = await handleRequest({ jsonrpc: "2.0", id: 1, method: "prompts/list" })
   const prompt = await handleRequest({
@@ -905,6 +927,52 @@ test("a non-provider passive failure stays inconclusive", () => {
   assert.equal(result.reason, "passive-inconclusive")
 })
 
+test("real-task result keeps outcome metrics but no prompt or response text", () => {
+  const messages = [
+    { type: "idle", time: { created: 100 }, outcome: "succeeded" },
+    { type: "assistant", time: { created: 200 }, model: { providerID: "acme", id: "one" }, content: [{ type: "text", text: "private answer" }] },
+    { type: "assistant", time: { created: 300 }, model: { providerID: "acme", id: "two" }, retry: { attempt: 1 }, content: [
+      { type: "tool", state: { status: "error", error: { message: "private tool error" } } },
+      { type: "text", text: "private final answer" },
+    ] },
+    { type: "model-switched", time: { created: 350 } },
+    { type: "idle", time: { created: 500 }, outcome: "succeeded" },
+  ]
+  const result = taskResult({ session: { model: { providerID: "acme", id: "two" } }, messages })
+  assert.equal(result.key, "acme/two")
+  assert.equal(result.ok, true)
+  assert.equal(result.steps, 2)
+  assert.equal(result.retries, 1)
+  assert.equal(result.toolFailures, 1)
+  assert.equal(result.switches, 1)
+  assert.equal(result.latencyMs, 300)
+  assert.ok(!JSON.stringify(result).includes("private"))
+})
+
+test("interrupted real tasks are not scored as model failures", () => {
+  const result = taskResult({
+    messages: [
+      { type: "assistant", model: { providerID: "acme", id: "one" }, content: [] },
+      { type: "idle", outcome: "interrupted", time: { created: 2 } },
+    ],
+  })
+  assert.equal(result, undefined)
+})
+
+test("real-task reliability uses recent completed tasks", () => {
+  const health = emptyHealth()
+  recordTask(health, "acme/one", { ok: true, outcome: "succeeded", steps: 2, retries: 0, toolFailures: 0, switches: 0, latencyMs: 100 })
+  recordTask(health, "acme/one", { ok: false, outcome: "failed", steps: 4, retries: 1, toolFailures: 1, switches: 1, latencyMs: 300 })
+  const stats = taskReliability(health, "acme/one")
+  assert.equal(stats.samples, 2)
+  assert.equal(stats.score, 50)
+  assert.equal(stats.avgSteps, 3)
+  assert.equal(stats.retryRate, 0.5)
+  assert.equal(stats.toolFailureRate, 0.5)
+  assert.equal(taskReport(health)[0].key, "acme/one")
+  assert.equal(qualityReport(health)[0].realTasks.score, 50)
+})
+
 test("account config stores env names, never key values", () => {
   const dir = mkdtempSync(join(tmpdir(), "lifeguard-accounts-"))
   const path = join(dir, "accounts.json")
@@ -977,7 +1045,8 @@ test("quota normalization computes remaining from limit and usage", () => {
 
 test("benchmark packs are deterministic and weighted", () => {
   assert.deepEqual(PACKS.basic, ["text", "json"])
-  assert.deepEqual(PACKS.reasoning, ["text", "json", "arithmetic", "sequence", "negation"])
+  assert.deepEqual(PACKS.reasoning, ["text", "json", "arithmetic", "sequence", "negation", "constraint", "probability"])
+  assert.deepEqual(PACKS.coding, ["text", "json", "off-by-one", "null-guard", "async-error"])
   assert.equal(CASES.json.weight, 2)
   assert.equal(CASES.tools.weight, 3)
 })
@@ -989,6 +1058,8 @@ test("benchmark gives a perfect score when every case passes", async () => {
       if (prompt.includes("17 * 23")) return { ok: true, text: "391", latencyMs: 10 }
       if (prompt.includes("2, 3, 5, 8, 13")) return { ok: true, text: "21", latencyMs: 10 }
       if (prompt.includes("glip")) return { ok: true, text: "no", latencyMs: 10 }
+      if (prompt.includes("Who finishes second")) return { ok: true, text: "B", latencyMs: 10 }
+      if (prompt.includes("probability their sum is 7")) return { ok: true, text: "1/6", latencyMs: 10 }
       return { ok: true, text: "LG_BENCH_OK", latencyMs: 10 }
     },
   }
@@ -1010,6 +1081,21 @@ test("benchmark keeps liveness separate from a low quality score", async () => {
   assert.equal(report.score, 33)
 })
 
+test("coding benchmark validates fixes without executing generated code", async () => {
+  const adapter = {
+    async test(_model, { prompt }) {
+      if (prompt.includes("sum from 1 through n")) return { ok: true, text: JSON.stringify({ code: "function sumTo(n) { let sum = 0; for (let i = 1; i <= n; i++) sum += i; return sum; }" }) }
+      if (prompt.includes("null or undefined")) return { ok: true, text: JSON.stringify({ code: "function first(items) { if (!Array.isArray(items)) return null; return items[0]; }" }) }
+      if (prompt.includes("malformed JSON")) return { ok: true, text: JSON.stringify({ code: "async function loadJSON(url) { try { const response = await fetch(url); if (!response.ok) return null; return await response.json(); } catch { return null; } }" }) }
+      if (prompt.includes('"items"')) return { ok: true, text: '{"ok":true,"marker":"LG_BENCH_OK","items":[1,2,3]}' }
+      return { ok: true, text: "LG_BENCH_OK" }
+    },
+  }
+  const report = await runBenchmark({ adapter, model: { key: "acme/one" }, pack: "coding" })
+  assert.equal(report.score, 100)
+  assert.equal(report.cases.length, 5)
+})
+
 test("a provider failure stops a benchmark immediately", async () => {
   const adapter = { async test() { return { ok: false, reason: "status-429" } } }
   const report = await runBenchmark({ adapter, model: { key: "acme/one" }, pack: "reasoning" })
@@ -1028,6 +1114,82 @@ test("health stores benchmark results without marking a live model dead", () => 
   })
   assert.equal(health.models["acme/one"].ok, true)
   assert.equal(health.models["acme/one"].benchmarks.score, 33)
+})
+
+test("public benchmark data is cached, normalized and conservatively matched", async () => {
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-public-"))
+  process.env.LIFEGUARD_HOME = dir
+  const at = Date.parse("2026-11-29T12:00:00.000Z")
+  const swe = {
+    leaderboards: [
+      { name: "Verified", results: [
+        { name: "Acme Coder 1 (high)", model_display: "Acme Coder 1", agent: "mini-SWE-agent", resolved: 72.5, date: "2026-02-01", checked: true, "mini-swe-agent_version": "2.0" },
+        { name: "Other Agent + Acme Coder 1", model_display: "Acme Coder 1", agent: "Other", resolved: 99, date: "2026-02-01" },
+      ] },
+    ],
+  }
+  const lcb = {
+    models: [{ model_name: "acme-coder-1", model_repr: "Acme-Coder-1", model_style: "Chat", link: "https://example.com/model" }],
+    performances: [
+      { model: "Acme-Coder-1", "pass@1": 80, date: at - 86_400_000 },
+      { model: "Acme-Coder-1", "pass@1": 100, date: at },
+    ],
+  }
+  try {
+    const data = await loadPublicBenchmarks({
+      force: true,
+      now: () => at,
+      fetchImpl: async (url) => ({
+        ok: true,
+        text: async () => JSON.stringify(url.includes("SWE-bench") ? swe : lcb),
+      }),
+    })
+    assert.equal(data.sources["swe-bench-verified-bash"].length, 1)
+    assert.equal(data.sources["livecodebench-code-generation"][0].score, 90)
+    assert.equal(existsSync(publicBenchmarksCachePath()), true)
+    const report = comparePublicBenchmarks({ model: { key: "acme/coder-1", name: "Acme Coder 1", id: "coder-1" }, data })
+    assert.equal(report.matches.length, 2)
+    assert.equal(report.ambiguous.length, 0)
+    assert.equal(selectPublicScore(report, "swe-bench-verified-bash").score, 72.5)
+    assert.equal(selectPublicScore(report, "livecodebench-code-generation").score, 90)
+    assert.throws(() => comparePublicBenchmarks({ model: {}, data, source: "missing" }), /unknown public benchmark/)
+  } finally {
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("ambiguous public benchmark matches require an explicit model name", () => {
+  const data = {
+    fetchedAt: "2026-11-29T12:00:00.000Z",
+    stale: false,
+    source: "network",
+    sources: {
+      "swe-bench-verified-bash": [
+        { modelName: "Acme Coder (high)", displayName: "Acme Coder", score: 70, samples: 500, date: "2026-02-01" },
+        { modelName: "Acme Coder (medium)", displayName: "Acme Coder", score: 60, samples: 500, date: "2026-02-01" },
+      ],
+      "livecodebench-code-generation": [],
+    },
+  }
+  const model = { key: "acme/coder", name: "Acme Coder", id: "coder" }
+  const report = comparePublicBenchmarks({ model, data })
+  assert.deepEqual(report.ambiguous, ["swe-bench-verified-bash"])
+  assert.equal(selectPublicScore(report, "swe-bench-verified-bash"), null)
+  const explicit = comparePublicBenchmarks({ model, data, benchmarkModel: "Acme Coder (high)" })
+  assert.equal(explicit.matches.length, 1)
+  assert.equal(explicit.matches[0].matchType, "manual")
+})
+
+test("public benchmark reports can be stored without changing liveness", () => {
+  const health = emptyHealth("test")
+  record(health, "acme/one", { ok: true, reason: "ok" })
+  recordPublicBenchmarks(health, "acme/one", { fetchedAt: "2026-11-29T12:00:00.000Z", stale: false, matches: [], ambiguous: [] })
+  assert.equal(health.models["acme/one"].ok, true)
+  assert.equal(health.models["acme/one"].publicBenchmarks.stale, false)
+  assert.ok(health.models["acme/one"].publicBenchmarks.checkedAt)
 })
 
 test("default policy allows a tool-capable model", () => {
@@ -1054,6 +1216,52 @@ test("policy quality floor rejects unknown and low scores", () => {
   health.models["acme/one"] = { benchmarks: { score: 55 } }
   const low = evaluatePolicy({ policy: { ...defaultPolicy(), qualityFloor: 70 }, model, health })
   assert.ok(low.violations.some((entry) => entry.code === "quality-below-floor"))
+})
+
+test("policy can enforce public benchmark and real-task quality floors", () => {
+  const model = { key: "acme/one", providerID: "acme", tools: true, free: true }
+  const health = emptyHealth()
+  health.models["acme/one"] = {
+    publicBenchmarks: {
+      fetchedAt: new Date().toISOString(),
+      stale: false,
+      matches: [{ benchmark: "swe-bench-verified-bash", modelName: "Acme One", score: 80, date: "2026-02-01" }],
+    },
+    tasks: Array.from({ length: 5 }, (_, index) => ({
+      ok: index < 4,
+      outcome: index < 4 ? "succeeded" : "failed",
+      at: new Date(Date.now() - index * 1_000).toISOString(),
+      steps: 2,
+      retries: 0,
+      toolFailures: 0,
+      switches: 0,
+      latencyMs: 100,
+    })),
+  }
+  const allowed = evaluatePolicy({
+    policy: { ...defaultPolicy(), publicQualityFloor: 75, taskQualityFloor: 70 },
+    model,
+    health,
+  })
+  assert.equal(allowed.allowed, true)
+  const lowPublic = evaluatePolicy({
+    policy: { ...defaultPolicy(), publicQualityFloor: 85 },
+    model,
+    health,
+  })
+  assert.ok(lowPublic.violations.some((entry) => entry.code === "public-quality-below-floor"))
+  const lowTask = evaluatePolicy({
+    policy: { ...defaultPolicy(), taskQualityFloor: 90 },
+    model,
+    health,
+  })
+  assert.ok(lowTask.violations.some((entry) => entry.code === "task-quality-below-floor"))
+  const unknownTask = evaluatePolicy({
+    policy: { ...defaultPolicy(), taskQualityFloor: 70, taskMinSamples: 10 },
+    model,
+    health,
+  })
+  assert.ok(unknownTask.violations.some((entry) => entry.code === "task-quality-unknown"))
 })
 
 test("budget blocks paid models but never free models", () => {
@@ -1151,6 +1359,26 @@ test("health sync merges observations and keeps the newest verdict", () => {
   assert.equal(merged.models["acme/one"].ok, false)
   assert.equal(merged.models["acme/one"].observations.length, 2)
   assert.equal(merged.checkedAt, "2026-11-29T11:00:00.000Z")
+})
+
+test("health sync merges real tasks and keeps the newest public benchmark report", () => {
+  const local = emptyHealth("opencode")
+  local.models["acme/one"] = {
+    ok: true,
+    checkedAt: "2026-11-29T10:00:00.000Z",
+    tasks: [{ ok: true, at: "2026-11-29T10:00:00.000Z", outcome: "succeeded" }],
+    publicBenchmarks: { checkedAt: "2026-11-29T10:00:00.000Z", matches: [] },
+  }
+  const remote = emptyHealth("opencode")
+  remote.models["acme/one"] = {
+    ok: true,
+    checkedAt: "2026-11-29T11:00:00.000Z",
+    tasks: [{ ok: false, at: "2026-11-29T11:00:00.000Z", outcome: "failed" }],
+    publicBenchmarks: { checkedAt: "2026-11-29T11:00:00.000Z", matches: [{ benchmark: "swe-bench-verified-bash", score: 80 }] },
+  }
+  const merged = mergeHealth(local, remote)
+  assert.equal(merged.models["acme/one"].tasks.length, 2)
+  assert.equal(merged.models["acme/one"].publicBenchmarks.matches[0].score, 80)
 })
 
 test("sync config stores machine identity but no endpoint or token", () => {
@@ -1328,6 +1556,7 @@ test("dashboard serves HTML and a read-only overview", async () => {
     assert.equal(overview.harness, "test")
     assert.equal(overview.health.summary.total, 1)
     assert.ok(Array.isArray(overview.doctor.issues))
+    assert.ok(Array.isArray(overview.quality))
     assert.equal(overview.catalog.available, true)
     assert.equal(overview.catalog.stale, false)
     assert.equal(JSON.stringify(overview).includes("private-provider-detail"), false)

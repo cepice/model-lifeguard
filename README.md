@@ -11,7 +11,8 @@ at a time.
 ```bash
 npx model-lifeguard probe      # which free models actually answer, right now
 npx model-lifeguard discover   # what is newer or cheaper than what you use
-npx model-lifeguard status     # what was dead last time
+npx model-lifeguard status     # health, reliability and quality evidence
+npx model-lifeguard public --model openai/gpt-4o  # compare published benchmark scores
 ```
 
 ## The problem
@@ -421,10 +422,13 @@ outcomes into `health-opencode.json`:
 }
 ```
 
-It listens to `session.step.ended` and `session.step.failed`, keeps only model,
-outcome, latency and error category, and discards raw provider text. Synthetic
+It listens to `session.step.ended`, `session.step.failed` and `session.idle`.
+Step events feed liveness and reliability. Completed idle turns feed a separate
+real-task quality history: outcome, steps, retries, tool failures, model switches
+and latency. Prompts, answers, project names, session IDs and raw provider text
+are never stored. Interrupted turns are not counted as model failures. Synthetic
 `lifeguard probe` sessions are ignored so results are not counted twice. Writes
-are serialized and each assistant message is recorded once per process.
+are serialized and each event is recorded once per process.
 
 See `integrations/opencode/README.md`.
 
@@ -463,6 +467,7 @@ result under `benchmarks` in the health file.
 ```bash
 lifeguard bench --model opencode-go/hungerg-free --pack basic
 lifeguard bench --model opencode-go/hungerg-free --pack reasoning
+lifeguard bench --model opencode-go/hungerg-free --pack coding
 lifeguard bench --model opencode-go/hungerg-free --pack agent
 lifeguard bench --model provider/paid-model --pack basic --allow-paid
 ```
@@ -470,7 +475,8 @@ lifeguard bench --model provider/paid-model --pack basic --allow-paid
 | Pack | Checks |
 | --- | --- |
 | `basic` | exact instruction, structured JSON |
-| `reasoning` | basic + arithmetic, sequence, negation |
+| `reasoning` | basic + arithmetic, sequence, negation, ordering constraints, probability |
+| `coding` | basic + deterministic off-by-one, null-guard and async-error fixes |
 | `agent` | basic + a real tool call |
 
 ```
@@ -488,7 +494,41 @@ Rules:
 - a low score does not mark a live model dead; liveness and quality stay separate
 - tool checks may be `SKIP` when the harness needs interactive permission
 
-These are capability checks, not a claim about general model quality.
+These are capability checks, not a claim about general model quality. The
+coding pack checks source text deterministically; it never executes generated
+code.
+
+## Public benchmark reference scores
+
+You can compare a model with published results without running those benchmarks:
+
+```bash
+lifeguard public --model openai/gpt-4o
+lifeguard public --model anthropic/claude-sonnet-4 --source swe-bench-verified-bash
+lifeguard public --model openai/gpt-4o --benchmark-model "GPT 4o" --save
+lifeguard public --model openai/gpt-4o --refresh --json
+```
+
+Two sources are supported:
+
+| Source | What it measures | Important condition |
+| --- | --- | --- |
+| `swe-bench-verified-bash` | SWE-bench Verified % resolved | Only comparable `mini-SWE-agent` rows; the agent scaffold is part of the score |
+| `livecodebench-code-generation` | LiveCodeBench pass@1 | Mean over the official release_v6 per-question JSON; the published set is historical |
+
+The command stores no model calls and spends no tokens. Data is cached for 12
+hours under `~/.model-lifeguard/public-benchmarks-cache.json`. `--save` stores
+the report under the model's `publicBenchmarks` health entry so policy, doctor,
+shadow, status and the dashboard can use it later.
+
+Matching is conservative. Provider/model IDs, display names, canonical IDs and
+families are normalized, but if multiple leaderboard rows match, no score is
+selected automatically. Use `--benchmark-model` with the exact published name.
+Every match keeps its source URL, date, sample count, checked flag and evaluation
+conditions.
+
+These scores are **reference data**, not a local evaluation, not a guarantee of
+quality, and not directly comparable across different scaffolds or datasets.
 
 ## Policy engine
 
@@ -498,6 +538,8 @@ its own; it answers whether a candidate is allowed.
 ```bash
 lifeguard policy init
 lifeguard policy set --timezone Europe/Prague --max-monthly-usd 10 --quality-floor 70
+lifeguard policy set --public-quality-floor 65 --public-benchmark swe-bench-verified-bash
+lifeguard policy set --task-quality-floor 80 --task-min-samples 5
 lifeguard policy set --free-hours 22:00-06:00 --deny-provider refuseless
 lifeguard policy set --allow-model "opencode-go/*,openrouter/z-ai/*"
 lifeguard policy show
@@ -513,6 +555,10 @@ Example policy:
   "timezone": "Europe/Prague",
   "maxMonthlyUsd": 10,
   "qualityFloor": 70,
+  "publicQualityFloor": null,
+  "publicBenchmark": "swe-bench-verified-bash",
+  "taskQualityFloor": null,
+  "taskMinSamples": 5,
   "freeOnlyHours": [{ "start": "22:00", "end": "06:00" }],
   "preferProviders": ["opencode-go"],
   "denyProviders": ["refuseless"],
@@ -527,8 +573,12 @@ Rules:
 - `freeOnlyHours` supports overnight ranges and uses an IANA timezone
 - `maxMonthlyUsd` blocks paid models once supplied spend reaches the budget;
   `LIFEGUARD_MONTHLY_SPEND_USD` can provide it automatically
-- `qualityFloor` uses the latest stored benchmark score; missing scores are
-  rejected rather than guessed
+- `qualityFloor` uses the latest stored local benchmark score; missing scores
+  are rejected rather than guessed
+- `publicQualityFloor` uses a stored, unambiguous public reference score and
+  rejects missing or stale data
+- `taskQualityFloor` uses completed real-task outcomes and requires
+  `taskMinSamples`; interrupted turns do not count
 - provider/model allowlists and denylists support `*` and `?` wildcards
 - `doctor` reports policy violations as errors
 - `shadow` skips policy-denied candidates and shows the exact rule
@@ -584,8 +634,8 @@ verdict wins and history is bounded. The relay refuses to start without a token.
 
 ## Local dashboard
 
-A read-only web view over health, chain issues, reliability, drift, accounts and
-policy.
+A read-only web view over health, chain issues, reliability, local and public
+quality evidence, real-task outcomes, drift, accounts and policy.
 
 ```bash
 lifeguard dashboard
@@ -758,15 +808,18 @@ catalogs are rejected.
 
 ## Limitations
 
-- **It reacts to provider failures and checks basic capability, not quality.**
-  A model that passes the canaries can still write bad code. Judging quality needs
-  benchmarks, not a probe.
+- **Liveness is not quality.** A model can answer every probe and still write
+  bad code. Local packs, real-task outcomes and public benchmark scores are
+  separate signals; none proves general quality.
 - **Free tiers rate limit.** Probing 30 models at once will trip limits and
   produce false "dead" verdicts. Keep `--concurrency` low.
 - **Prices come from models.dev**, which can lag a provider's own pricing page.
   Treat `discover` as a hint to check, not as billing truth.
 - **Codex and [CC] cannot be probed through an API**, so each model costs a
   process start. Prefer `--limit` there.
+- **Public benchmark scores are not apples-to-apples by default.** SWE-bench
+  includes an agent scaffold; LiveCodeBench's published release is historical.
+  Read the stored conditions before using a floor.
 
 ## License
 

@@ -66,6 +66,21 @@ export const TOOLS = [
     },
   },
   {
+    name: "lifeguard_public",
+    description: "Compare a model with published SWE-bench Verified and LiveCodeBench reference scores. Does not run or save an evaluation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        model: { type: "string", description: "provider/model" },
+        source: { type: "string", description: "swe-bench-verified-bash or livecodebench-code-generation" },
+        benchmarkModel: { type: "string", description: "Exact leaderboard model name when matching is ambiguous" },
+        refresh: { type: "boolean", description: "Bypass the local public-data cache" },
+      },
+      required: ["model"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "lifeguard_explain",
     description: "Explain model switches, provider failures, outcome and cost in an OpenCode session.",
     inputSchema: {
@@ -224,6 +239,13 @@ export async function handleRequest(request, { call = callCli } = {}) {
               minScore: "--min-score",
             })
             break
+          case "lifeguard_public":
+            command = "public"
+            args = [
+              "--model", String(input.model ?? ""),
+              ...flags(input, { source: "--source", benchmarkModel: "--benchmark-model", refresh: "--refresh" }),
+            ]
+            break
           case "lifeguard_explain":
             command = "explain"
             args = [String(input.sessionID ?? ""), ...flags(input, { harness: "--harness" })]
@@ -270,7 +292,7 @@ export async function handleRequest(request, { call = callCli } = {}) {
         if (!description) return rpcError(id, -32602, `unknown prompt: ${name}`)
         const text = name === "diagnose-model-failure"
           ? `Use lifeguard_explain for session ${params?.arguments?.sessionID ?? ""}. Summarise the first provider failure, every switch and the final outcome. Do not invent a cause when the transcript has none.`
-          : "Run lifeguard_doctor, then lifeguard_shadow. Report errors first, then skipped models and the concrete config changes the user may choose to make."
+          : "Run lifeguard_doctor, then lifeguard_shadow. Report errors first, then skipped models and the concrete config changes the user may choose to make. If quality evidence is requested, use lifeguard_status and lifeguard_public; clearly distinguish local tests, real-task outcomes and published reference scores."
         return {
           jsonrpc: "2.0",
           id,

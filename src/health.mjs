@@ -86,8 +86,40 @@ export function record(health, key, result) {
     ...(Number.isFinite(result.latencyMs) ? { latencyMs: Math.max(0, Math.round(result.latencyMs)) } : {}),
     ...(result.capabilities ? { capabilities: { ...result.capabilities, checkedAt: at } } : {}),
     ...(result.benchmarks ? { benchmarks: { ...result.benchmarks, checkedAt: at } } : {}),
+    ...(result.publicBenchmarks ? { publicBenchmarks: { ...result.publicBenchmarks, checkedAt: at } } : {}),
     ...(quota ? { quota } : { quota: undefined }),
   }
+  return health
+}
+
+/** Store public reference scores without changing the liveness verdict. */
+export function recordPublicBenchmarks(health, key, report) {
+  if (!safeModelKey(key) || !report || !Array.isArray(report.matches)) return health
+  const previous = health.models[key] ?? {}
+  health.models[key] = {
+    ...previous,
+    publicBenchmarks: { ...report, checkedAt: new Date().toISOString() },
+  }
+  return health
+}
+
+/** Store a completed real-task outcome without changing the liveness verdict. */
+export function recordTask(health, key, result) {
+  if (!safeModelKey(key) || typeof result?.ok !== "boolean") return health
+  const previous = health.models[key] ?? {}
+  const at = new Date().toISOString()
+  const tasks = [...(Array.isArray(previous.tasks) ? previous.tasks : []), {
+    ok: result.ok,
+    outcome: result.outcome ?? (result.ok ? "succeeded" : "failed"),
+    at,
+    ...(Number.isFinite(result.steps) ? { steps: Math.max(0, Math.round(result.steps)) } : {}),
+    ...(Number.isFinite(result.retries) ? { retries: Math.max(0, Math.round(result.retries)) } : {}),
+    ...(Number.isFinite(result.toolFailures) ? { toolFailures: Math.max(0, Math.round(result.toolFailures)) } : {}),
+    ...(Number.isFinite(result.switches) ? { switches: Math.max(0, Math.round(result.switches)) } : {}),
+    ...(Number.isFinite(result.latencyMs) ? { latencyMs: Math.max(0, Math.round(result.latencyMs)) } : {}),
+    ...(result.providerFailure === true ? { providerFailure: true } : {}),
+  }].slice(-200)
+  health.models[key] = { ...previous, tasks }
   return health
 }
 

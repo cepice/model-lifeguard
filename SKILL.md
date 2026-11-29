@@ -29,6 +29,7 @@ lifeguard status                # latest verdicts plus a reliability ranking
 lifeguard doctor                # lint the chain and suggest concrete fixes
 lifeguard canary --model a/b    # test text, JSON and optionally tool calls
 lifeguard bench --model a/b     # deterministic quality pack (paid needs consent)
+lifeguard public --model a/b     # compare published benchmark reference scores
 lifeguard explain               # why did this session switch models?
 lifeguard drift                 # did the model catalog change?
 lifeguard shadow                # predict the next fallback, change nothing
@@ -141,8 +142,16 @@ carry credentials; `--allow-insecure` is an explicit exception.
 `drift --save` refuses stale catalog data unless `--force` is used.
 
 The optional `integrations/opencode` plugin records passive health from real
-session steps into the same health file. It ignores synthetic probe sessions and
-never stores prompt or response text.
+session steps and completed turns into the same health file. Step outcomes feed
+reliability; idle outcomes feed a separate real-task quality history. It ignores
+synthetic probe sessions and never stores prompts, responses, project names or
+raw provider errors.
+
+`public` compares a model with published SWE-bench Verified and LiveCodeBench
+scores without running those benchmarks. Matching is conservative; ambiguous
+leaderboard names require `--benchmark-model`. Use `--save` to store reference
+data for policy, doctor and shadow. Public scores keep their source, date and
+conditions and are never treated as a local evaluation.
 
 `lifeguard account` manages environment-backed provider accounts. It can read
 OpenRouter credits or a generic quota endpoint, store cooldowns and select the
@@ -207,8 +216,10 @@ Free tiers change weekly, prices monthly:
 
 ## Limits to state plainly
 
-- It measures **liveness and basic capability**, not quality. A model that passes
-  a canary can still write bad code. Canaries are cheap checks, not benchmarks.
+- It measures **liveness, basic capability, real-task outcomes and published
+  reference scores separately**. A model that passes a canary can still write bad
+  code. Local packs are deterministic smoke tests; public benchmarks have their
+  own scaffolds, dates and conditions.
 - Probing many models at once trips free-tier limits and produces false deaths.
   Keep concurrency at 2–4.
 - Prices come from models.dev and can lag the provider's own page.

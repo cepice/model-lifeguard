@@ -71,6 +71,20 @@ function mergeObservations(a, b) {
     .slice(-200)
 }
 
+function mergeTasks(a, b) {
+  const all = [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]
+  const seen = new Set()
+  return all
+    .filter((entry) => {
+      const key = `${entry?.at ?? ""}|${entry?.ok ?? ""}|${entry?.outcome ?? ""}|${entry?.steps ?? ""}|${entry?.retries ?? ""}|${entry?.toolFailures ?? ""}|${entry?.switches ?? ""}|${entry?.latencyMs ?? ""}`
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    .sort((x, y) => timestamp(x?.at) - timestamp(y?.at))
+    .slice(-200)
+}
+
 export function mergeHealth(local, remote, now = new Date().toISOString()) {
   if (!remote?.models) return local
   const models = { ...(local?.models ?? {}) }
@@ -78,15 +92,21 @@ export function mergeHealth(local, remote, now = new Date().toISOString()) {
     if (!safeModelKey(key)) continue
     const current = models[key]
     if (!current) {
-      models[key] = { ...incoming, observations: mergeObservations([], incoming.observations) }
+      models[key] = {
+        ...incoming,
+        observations: mergeObservations([], incoming.observations),
+        tasks: mergeTasks([], incoming.tasks),
+      }
       continue
     }
     const latest = newest(current, incoming)
     models[key] = {
       ...latest,
       observations: mergeObservations(current.observations, incoming.observations),
+      tasks: mergeTasks(current.tasks, incoming.tasks),
       capabilities: newest({ checkedAt: current.capabilities?.checkedAt, capabilities: current.capabilities }, { checkedAt: incoming.capabilities?.checkedAt, capabilities: incoming.capabilities }).capabilities,
       benchmarks: newest({ checkedAt: current.benchmarks?.checkedAt, benchmarks: current.benchmarks }, { checkedAt: incoming.benchmarks?.checkedAt, benchmarks: incoming.benchmarks }).benchmarks,
+      publicBenchmarks: newest({ checkedAt: current.publicBenchmarks?.checkedAt, publicBenchmarks: current.publicBenchmarks }, { checkedAt: incoming.publicBenchmarks?.checkedAt, publicBenchmarks: incoming.publicBenchmarks }).publicBenchmarks,
       quota: newest({ checkedAt: current.quota?.checkedAt, quota: current.quota }, { checkedAt: incoming.quota?.checkedAt, quota: incoming.quota }).quota,
     }
   }

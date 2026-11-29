@@ -70,11 +70,51 @@ export const CASES = {
     },
     weight: 3,
   },
+  constraint: {
+    id: "constraint",
+    prompt: "A, B and C finish in order. B is not first. C is immediately after A. Who finishes second? Reply only A, B or C.",
+    validate: (result) => /^b\b/i.test(textOf(result)),
+    weight: 2,
+  },
+  probability: {
+    id: "probability",
+    prompt: "Two fair six-sided dice are rolled. What is the probability their sum is 7? Reply only a reduced fraction.",
+    validate: (result) => /^1\s*\/\s*6\b/.test(textOf(result)),
+    weight: 2,
+  },
+  "off-by-one": {
+    id: "off-by-one",
+    prompt: `Fix this JavaScript function so it returns the sum from 1 through n inclusive. Return only valid JSON with a "code" string.\nfunction sumTo(n) { let sum = 0; for (let i = 1; i < n; i++) sum += i; return sum; }`,
+    validate: (result) => {
+      const code = String(jsonObject(result)?.code ?? "")
+      return /for\s*\([^)]*i\s*=\s*1[^)]*i\s*<=\s*n/i.test(code) && /sum\s*\+=\s*i/i.test(code) && /return\s+sum/i.test(code)
+    },
+    weight: 3,
+  },
+  "null-guard": {
+    id: "null-guard",
+    prompt: `Fix this JavaScript function so null or undefined returns null and an empty array returns undefined. Return only valid JSON with a "code" string.\nfunction first(items) { return items[0]; }`,
+    validate: (result) => {
+      const code = String(jsonObject(result)?.code ?? "")
+      return /Array\.isArray\s*\(\s*items\s*\)/.test(code) && /return\s+null/i.test(code) && /items\s*\[\s*0\s*\]/.test(code)
+    },
+    weight: 3,
+  },
+  "async-error": {
+    id: "async-error",
+    prompt: `Fix this JavaScript function so malformed JSON and HTTP errors return null instead of rejecting. Return only valid JSON with a "code" string.\nasync function loadJSON(url) { const response = await fetch(url); return response.json(); }`,
+    validate: (result) => {
+      const code = String(jsonObject(result)?.code ?? "")
+      return /try\s*\{/.test(code) && /catch\s*(?:\([^)]*\))?\s*\{/.test(code) && /response\.ok/.test(code) && /return\s+null/i.test(code)
+    },
+    weight: 3,
+  },
 }
 
 export const PACKS = {
   basic: ["text", "json"],
-  reasoning: ["text", "json", "arithmetic", "sequence", "negation"],
+  reasoning: ["text", "json", "arithmetic", "sequence", "negation", "constraint", "probability"],
+  coding: ["text", "json", "off-by-one", "null-guard", "async-error"],
   agent: ["text", "json", "tools"],
 }
 

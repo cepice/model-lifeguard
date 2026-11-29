@@ -22,9 +22,12 @@ absolute path or a `file://` URL.
 - `session.step.ended` → successful observation with model and step latency
 - `session.step.failed` → failed observation only when the error is a provider
   failure (429, quota, auth, gone model, 5xx, timeout)
+- `session.idle` → completed real-task outcome with steps, retries, tool
+  failures, model switches and latency
 
 A context overflow, content filter or user abort stays inconclusive and does not
-change the previous verdict.
+change the previous verdict. Interrupted idle turns are not counted as task
+failures. Real-task history is stored separately from liveness observations.
 
 ## Safety
 
