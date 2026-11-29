@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from "node:fs"
-import { join } from "node:path"
-import { homedir } from "node:os"
+import { existsSync } from "node:fs"
 
 import { catalog, flatten, formatCost, looksFree } from "../src/catalog.mjs"
 import { discover, verdict } from "../src/discover.mjs"
@@ -23,6 +21,10 @@ import { addAccount, listAccounts, loadAccountConfig, loadAccountState, recordAc
 import { fetchProviderQuota } from "../src/provider-quota.mjs"
 import { packNames, runBenchmark, PACKS } from "../src/benchmark.mjs"
 import { defaultPolicy, evaluatePolicy, loadPolicy, policyPath, policySummary, savePolicy } from "../src/policy.mjs"
+import { addAlias, aliasConfigPath, aliasReport, loadAliases, removeAlias, resolveAlias, saveAliases } from "../src/aliases.mjs"
+import { defaultSyncConfig, loadSyncConfig, pullHealth, pushHealth, saveSyncConfig, syncConfigPath } from "../src/sync.mjs"
+import { chainFromOpencodeConfig } from "../src/opencode-config.mjs"
+import { startDashboard } from "../server/dashboard.mjs"
 
 const USAGE = `model-lifeguard — know what is alive, free and cheapest
 
@@ -40,6 +42,9 @@ Usage:
   lifeguard feed      [--enable|--disable|--preview|--publish] [--output path] [--url url]
   lifeguard account   [list|add|remove|status|next] [--provider p] [--id x] [--env VAR]
   lifeguard policy    [show|init|set|check] [--model a/b] [--chain a/b,c/d]
+  lifeguard alias     [list|add|remove|resolve|check] [--from a/b] [--to a/b]
+  lifeguard sync      [init|status|push|pull] [--machine-id x] [--harness opencode]
+  lifeguard dashboard start a local read-only web dashboard
   lifeguard mcp       start an MCP server over stdio
   lifeguard harnesses
   lifeguard chain     [--harness <id>]
@@ -90,6 +95,10 @@ Options:
   --allow-model a/b    policy: model allowlist
   --deny-model a/b     policy: model denylist
   --monthly-spend n    policy check: current paid spend
+  --from a/b           alias: old model reference
+  --to a/b             alias: replacement model reference
+  --machine-id x       sync: stable local machine label
+  --harness opencode   sync: health file to push/pull
   --json           machine-readable output
   --concurrency n  models tested at once (default 4)
 `
@@ -117,27 +126,6 @@ function parseArgs(argv) {
 function fail(message) {
   console.error(`lifeguard: ${message}`)
   process.exit(1)
-}
-
-function opencodeConfigPath() {
-  return join(homedir(), ".config", "opencode", "opencode.json")
-}
-
-/** The chain OpenCode is configured with, if any. */
-function chainFromOpencodeConfig() {
-  const path = opencodeConfigPath()
-  if (!existsSync(path)) return []
-  try {
-    const raw = JSON.parse(readFileSync(path, "utf8"))
-    const entry = raw?.plugins?.find((item) => item?.package === "./model-fallback")
-    const chain = entry?.options?.chain
-    if (Array.isArray(chain)) return chain
-    // Fall back to the model and its fallback list, if the config uses that shape.
-    const models = raw?.fallback?.models
-    return Array.isArray(models) ? models : []
-  } catch {
-    return []
-  }
 }
 
 function resolveChain(args) {
@@ -343,6 +331,7 @@ async function commandDoctor(args) {
   const models = flatten(await catalog())
   const health = load(defaultPath(adapter?.id))
   const policy = existsSync(policyPath()) ? loadPolicy() : undefined
+  const aliases = existsSync(aliasConfigPath()) ? loadAliases() : undefined
   const monthlySpend = Number(args["monthly-spend"] ?? process.env.LIFEGUARD_MONTHLY_SPEND_USD ?? 0)
   const detectedProviders = adapter?.listProviders ? await adapter.listProviders() : undefined
   // An empty result usually means the provider API was briefly unavailable.
@@ -360,6 +349,7 @@ async function commandDoctor(args) {
     minContext: Number.isFinite(minContext) && minContext >= 0 ? minContext : 0,
     policy,
     monthlySpend: Number.isFinite(monthlySpend) ? monthlySpend : 0,
+    aliases,
   })
 
   if (args.json) {
@@ -651,6 +641,97 @@ async function commandNotify(args) {
   if (!result.ok) process.exitCode = 1
 }
 
+async function commandSync(args) {
+  const subcommand = args._[1] ?? "status"
+  let config = loadSyncConfig()
+
+  if (subcommand === "init") {
+    if (typeof args["machine-id"] !== "string") fail("sync init needs --machine-id")
+    config = saveSyncConfig({ ...config, machineID: args["machine-id"], harnesses: [...new Set([...(config.harnesses ?? []), args.harness ?? "opencode"])] })
+    if (args.json) console.log(JSON.stringify(config, null, 2))
+    else console.log(`sync initialized: ${config.machineID} (${syncConfigPath()})`)
+    return
+  }
+
+  if (subcommand === "status") {
+    const status = {
+      machineID: config.machineID,
+      harnesses: config.harnesses,
+      urlConfigured: Boolean(args.url || process.env.LIFEGUARD_SYNC_URL),
+      tokenConfigured: Boolean(process.env.LIFEGUARD_SYNC_TOKEN),
+    }
+    if (args.json) console.log(JSON.stringify(status, null, 2))
+    else {
+      console.log(`machine: ${config.machineID ?? "not initialized"}`)
+      console.log(`harnesses: ${config.harnesses.join(", ") || "none"}`)
+      console.log(`endpoint: ${status.urlConfigured ? "configured" : "missing"}`)
+      console.log(`token: ${status.tokenConfigured ? "configured" : "missing"}`)
+    }
+    return
+  }
+
+  if (subcommand === "push" || subcommand === "pull") {
+    const harness = typeof args.harness === "string" ? args.harness : "opencode"
+    const options = {
+      url: typeof args.url === "string" ? args.url : process.env.LIFEGUARD_SYNC_URL,
+      token: process.env.LIFEGUARD_SYNC_TOKEN,
+      harness,
+      ...(subcommand === "push" ? { machineID: config.machineID } : {}),
+    }
+    const result = subcommand === "push" ? await pushHealth(options) : await pullHealth(options)
+    if (args.json) console.log(JSON.stringify(result, null, 2))
+    else console.log(`${subcommand}: ${result.ok ? "ok" : "failed"} (HTTP ${result.status})${result.models ? `, ${result.models} models` : ""}`)
+    if (!result.ok) process.exitCode = 1
+    return
+  }
+
+  fail(`unknown sync command: ${subcommand}`)
+}
+
+async function commandAlias(args) {
+  const subcommand = args._[1] ?? "list"
+  const models = flatten(await catalog())
+  let config = loadAliases()
+
+  if (subcommand === "add") {
+    config = addAlias(config, args.from, args.to)
+    if (args.json) console.log(JSON.stringify(config, null, 2))
+    else console.log(`alias added: ${args.from} -> ${args.to}`)
+    return
+  }
+  if (subcommand === "remove") {
+    config = removeAlias(config, args.from)
+    if (args.json) console.log(JSON.stringify(config, null, 2))
+    else console.log(`alias removed: ${args.from}`)
+    return
+  }
+  if (subcommand === "list") {
+    if (args.json) console.log(JSON.stringify(config, null, 2))
+    else {
+      const entries = Object.entries(config.aliases)
+      if (!entries.length) console.log("no aliases configured")
+      else for (const [from, to] of entries) console.log(`${from} -> ${to}`)
+    }
+    return
+  }
+  if (subcommand === "resolve") {
+    const key = args.from ?? args.model
+    if (!key) fail("alias resolve needs --from provider/model")
+    const result = resolveAlias(key, { models, aliases: config })
+    if (args.json) console.log(JSON.stringify(result, null, 2))
+    else console.log(result.resolved ? `${key} -> ${result.resolved} (${result.source})` : `${key}: no unique replacement`)
+    return
+  }
+  if (subcommand === "check") {
+    const report = aliasReport(resolveChain(args), { models, aliases: config })
+    if (args.json) console.log(JSON.stringify(report, null, 2))
+    else if (!report.length) console.log("all chain models resolve directly")
+    else for (const entry of report) console.log(`${entry.key}: ${entry.resolved ?? "no unique replacement"} (${entry.source})`)
+    return
+  }
+  fail(`unknown alias command: ${subcommand}`)
+}
+
 async function commandPolicy(args) {
   const subcommand = args._[1] ?? "show"
   const splitList = (value) => typeof value === "string" ? value.split(",").map((entry) => entry.trim()).filter(Boolean) : undefined
@@ -893,6 +974,12 @@ try {
     await commandAccount(args)
   } else if (command === "policy") {
     await commandPolicy(args)
+  } else if (command === "alias") {
+    await commandAlias(args)
+  } else if (command === "sync") {
+    await commandSync(args)
+  } else if (command === "dashboard") {
+    startDashboard({ harness: typeof args.harness === "string" ? args.harness : undefined })
   } else if (command === "mcp") {
     startMcpServer()
   } else if (command === "harnesses") {

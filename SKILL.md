@@ -36,6 +36,9 @@ lifeguard notify --health       # desktop/ntfy/webhook notification
 lifeguard feed --preview         # inspect the opt-in community payload
 lifeguard account status         # quota and account-pool health
 lifeguard policy check            # enforce budget, hours, provider and quality rules
+lifeguard alias check             # resolve renamed model IDs in a chain
+lifeguard sync status             # private multi-machine health sync
+lifeguard dashboard               # local read-only web view
 lifeguard mcp                   # expose diagnostics over MCP stdio
 lifeguard harnesses             # which harnesses are installed
 ```
@@ -145,6 +148,14 @@ live model "dead".
 `lifeguard policy` enforces user-authored rules: free-only hours, monthly budget,
 provider/model allowlists, denylists, tool support and a benchmark quality floor.
 Never change policy or monthly spend without explicit user consent.
+
+`lifeguard alias` resolves renamed model IDs from explicit mappings or models.dev
+canonical IDs. Never apply an ambiguous alias automatically.
+
+`lifeguard sync` shares full health files only with machines the user controls.
+Endpoint and token must come from the environment, never from stored config.
+`lifeguard dashboard` is read-only and defaults to loopback; a token is required
+for any non-loopback bind.
 
 The repository also ships a composite GitHub Action and a weekly report
 workflow. Hosted runners can run catalog-only checks; probing a real harness

@@ -8,6 +8,7 @@
 - **0.8** — quota API and account pools: done
 - **0.9** — deterministic quality benchmarks: done
 - **1.0** — policy engine: done
+- **1.1** — dashboard, alias resolver and private multi-machine sync: done
 
 ## 0.6 — community intelligence
 

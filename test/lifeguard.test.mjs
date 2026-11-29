@@ -22,6 +22,10 @@ import { addAccount, defaultAccountConfig, listAccounts, loadAccountConfig, reco
 import { fetchGenericQuota, fetchOpenRouterQuota, normalizeQuota } from "../src/provider-quota.mjs"
 import { CASES, PACKS, runBenchmark } from "../src/benchmark.mjs"
 import { defaultPolicy, evaluatePolicy, loadPolicy, savePolicy } from "../src/policy.mjs"
+import { addAlias, defaultAliases, loadAliases, resolveAlias, saveAliases } from "../src/aliases.mjs"
+import { defaultSyncConfig, loadSyncConfig, mergeHealth, saveSyncConfig } from "../src/sync.mjs"
+import { createPrivateSync } from "../server/private-sync.mjs"
+import { createDashboard } from "../server/dashboard.mjs"
 import { createServer } from "node:http"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -996,4 +1000,130 @@ test("shadow skips a policy-denied model", () => {
   })
   assert.equal(report.selected.key, "other/free")
   assert.ok(report.skipped[0].reasons.includes("policy-provider-denied"))
+})
+
+test("alias resolver prefers exact IDs, then explicit aliases, then canonical IDs", () => {
+  const models = [
+    { key: "new/one", canonicalModelID: "canonical/one" },
+    { key: "new/two", canonicalModelID: "canonical/one" },
+  ]
+  assert.equal(resolveAlias("new/one", { models }).source, "exact")
+  assert.equal(resolveAlias("old/one", { models, aliases: { aliases: { "old/one": "new/one" } } }).resolved, "new/one")
+  assert.equal(resolveAlias("canonical/one", { models }).source, "ambiguous")
+  assert.equal(resolveAlias("missing/one", { models }).resolved, null)
+})
+
+test("alias config round-trips through disk", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-alias-"))
+  const path = join(dir, "aliases.json")
+  try {
+    const config = addAlias(defaultAliases(), "old/one", "new/one", path)
+    const saved = saveAliases(config, path)
+    assert.equal(loadAliases(path).aliases["old/one"], "new/one")
+    assert.equal(saved.version, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("health sync merges observations and keeps the newest verdict", () => {
+  const local = emptyHealth("opencode")
+  local.checkedAt = "2026-11-29T10:00:00.000Z"
+  local.models["acme/one"] = {
+    ok: true,
+    checkedAt: "2026-11-29T10:00:00.000Z",
+    observations: [{ ok: true, at: "2026-11-29T10:00:00.000Z", latencyMs: 100 }],
+  }
+  const remote = emptyHealth("opencode")
+  remote.checkedAt = "2026-11-29T11:00:00.000Z"
+  remote.models["acme/one"] = {
+    ok: false,
+    reason: "status-429",
+    checkedAt: "2026-11-29T11:00:00.000Z",
+    observations: [{ ok: false, at: "2026-11-29T11:00:00.000Z", latencyMs: 200 }],
+  }
+  const merged = mergeHealth(local, remote)
+  assert.equal(merged.models["acme/one"].ok, false)
+  assert.equal(merged.models["acme/one"].observations.length, 2)
+  assert.equal(merged.checkedAt, "2026-11-29T11:00:00.000Z")
+})
+
+test("sync config stores machine identity but no endpoint or token", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-sync-"))
+  const path = join(dir, "sync.json")
+  try {
+    const saved = saveSyncConfig({ ...defaultSyncConfig(), machineID: "laptop", harnesses: ["opencode"] }, path)
+    const text = JSON.stringify(saved)
+    assert.equal(loadSyncConfig(path).machineID, "laptop")
+    assert.ok(!text.includes("http"))
+    assert.ok(!text.includes("Bearer"))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("private sync server requires a token and merges pushed health", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-private-sync-"))
+  const file = join(dir, "store.json")
+  const sync = createPrivateSync({ file, token: "secret" })
+  const server = createServer(sync.handler)
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const denied = await fetch(`${base}/v1/private/health?harness=opencode`)
+    assert.equal(denied.status, 401)
+    const health = emptyHealth("opencode")
+    health.models["acme/one"] = { ok: true, checkedAt: "2026-11-29T10:00:00.000Z" }
+    const pushed = await fetch(`${base}/v1/private/health?harness=opencode`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer secret" },
+      body: JSON.stringify({ machineID: "laptop", harness: "opencode", health }),
+    })
+    assert.equal(pushed.status, 202)
+    const pulled = await fetch(`${base}/v1/private/health?harness=opencode`, { headers: { Authorization: "Bearer secret" } })
+    const body = await pulled.json()
+    assert.equal(body.health.models["acme/one"].ok, true)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("dashboard serves HTML and a read-only overview", async () => {
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-dashboard-"))
+  process.env.LIFEGUARD_HOME = dir
+  const health = emptyHealth("test")
+  health.models["acme/one"] = { ok: true, checkedAt: "2026-11-29T10:00:00.000Z" }
+  const { save } = await import("../src/health.mjs")
+  save(join(dir, "health-test.json"), health)
+  const server = createServer(createDashboard({ harness: "test" }))
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const html = await fetch(base)
+    assert.equal(html.status, 200)
+    assert.match(await html.text(), /model-lifeguard dashboard/)
+    const overview = await (await fetch(`${base}/api/overview`)).json()
+    assert.equal(overview.harness, "test")
+    assert.equal(overview.health.summary.total, 1)
+    assert.ok(Array.isArray(overview.doctor.issues))
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("dashboard token protects the API", async () => {
+  const server = createServer(createDashboard({ harness: "test", token: "secret" }))
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    assert.equal((await fetch(`${base}/api/overview`)).status, 401)
+    assert.equal((await fetch(`${base}/api/overview?token=secret`)).status, 200)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
 })

@@ -8,6 +8,7 @@ import { formatCost, looksFree } from "./catalog.mjs"
 import { isDead, stale } from "./health.mjs"
 import { quotaState, formatCountdown } from "./quota.mjs"
 import { evaluatePolicy } from "./policy.mjs"
+import { resolveAlias } from "./aliases.mjs"
 
 /**
  * @param chain               ["provider/model", ...]
@@ -27,6 +28,7 @@ export function doctor({
   policy,
   now = new Date(),
   monthlySpend = 0,
+  aliases,
 }) {
   const issues = []
   const add = (severity, code, message, fix, model) => {
@@ -73,6 +75,12 @@ export function doctor({
 
     if (!model) {
       add("warn", "unknown-model", `Entry ${position} is not in the models.dev catalog: ${key}`, "Check the ID if it should be a public model.", key)
+      const alias = resolveAlias(key, { models, aliases })
+      if (alias.resolved) {
+        add("warn", "alias-available", `Entry ${position} has a known replacement: ${alias.resolved}`, `Replace ${key} with ${alias.resolved}.`, key)
+      } else if (alias.candidates.length > 1) {
+        add("warn", "alias-ambiguous", `Entry ${position} has several possible replacements: ${alias.candidates.join(", ")}`, "Choose one explicitly in aliases.json.", key)
+      }
     } else {
       if (!model.tools) {
         add("error", "no-tools", `Entry ${position} does not support tool calls: ${key}`, "Use a tool-capable model or remove it.", key)

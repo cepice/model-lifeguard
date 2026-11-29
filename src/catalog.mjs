@@ -39,6 +39,8 @@ export function flatten(raw) {
         tools: model?.tool_call !== false,
         context: model?.limit?.context ?? 0,
         released: model?.release_date ? Date.parse(model.release_date) : 0,
+        canonicalModelID: model?.canonical_model_id ?? null,
+        family: model?.family ?? null,
       })
     }
   }

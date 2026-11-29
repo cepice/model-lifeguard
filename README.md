@@ -535,12 +535,80 @@ Rules:
 
 `policy check` exits non-zero when any candidate is denied, so it is safe in CI.
 
+## Alias resolver
+
+Providers rename models. `alias` keeps a stale chain usable and suggests a
+replacement instead of silently dropping the entry.
+
+```bash
+lifeguard alias list
+lifeguard alias add --from old/deepseek-flash --to opencode/deepseek-v4.1-flash-free
+lifeguard alias resolve --from old/deepseek-flash
+lifeguard alias check --chain "old/deepseek-flash,opencode-go/hungerg-free"
+```
+
+Resolution order:
+
+1. exact catalog ID
+2. explicit alias from `aliases.json`
+3. `canonical_model_id` published by models.dev
+
+`doctor` reports `alias-available` with the concrete replacement. Ambiguous
+canonical matches are reported as `alias-ambiguous` and are never auto-applied.
+
+## Private multi-machine sync
+
+The community feed is public and sanitized. Sync is the opposite: full health
+files between machines you control, protected by a bearer token.
+
+```bash
+lifeguard sync init --machine-id laptop --harness opencode
+export LIFEGUARD_SYNC_URL="https://sync.example.com"
+export LIFEGUARD_SYNC_TOKEN="replace-me"
+lifeguard sync push --harness opencode
+lifeguard sync pull --harness opencode
+```
+
+Run the private relay:
+
+```bash
+LIFEGUARD_SYNC_TOKEN=replace-me \
+LIFEGUARD_SYNC_FILE=/var/lib/model-lifeguard/private.json \
+HOST=127.0.0.1 PORT=8789 \
+npm run serve-private
+```
+
+`sync.json` stores only the machine ID and harness list — no endpoint and no
+token. Observations from machines are merged and deduplicated; the newest
+verdict wins and history is bounded. The relay refuses to start without a token.
+
+## Local dashboard
+
+A read-only web view over health, chain issues, reliability, drift, accounts and
+policy.
+
+```bash
+lifeguard dashboard
+# http://127.0.0.1:8788
+```
+
+Defaults to loopback only, with no external assets. For a non-loopback bind,
+`LIFEGUARD_DASHBOARD_TOKEN` is mandatory:
+
+```bash
+LIFEGUARD_DASHBOARD_TOKEN=replace-me HOST=0.0.0.0 PORT=8788 \
+lifeguard dashboard
+```
+
+Open with `?token=replace-me` or send `Authorization: Bearer replace-me`. There
+are no write endpoints.
+
 ## GitHub Action
 
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v1.0.0
+- uses: cepice/model-lifeguard@v1.1.0
   with:
     command: doctor
     args: "--json"
