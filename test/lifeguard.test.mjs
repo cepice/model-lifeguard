@@ -31,6 +31,9 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+const fakeCatalog = { acme: { name: "Acme", models: { one: { id: "one", tool_call: true, cost: { input: 0, output: 0 } } } } }
+const fakeCatalogFetch = async () => ({ ok: true, json: async () => fakeCatalog })
+
 test("a 429 is a dead model", () => {
   assert.equal(classifyText("Free usage limit reached", 429).ok, false)
   assert.equal(classifyText("Free usage limit reached", 429).reason, "status-429")
@@ -1178,7 +1181,10 @@ test("dashboard serves HTML and a read-only overview", async () => {
   health.models["acme/one"] = { ok: true, checkedAt: "2026-11-29T10:00:00.000Z" }
   const { save } = await import("../src/health.mjs")
   save(join(dir, "health-test.json"), health)
-  const server = createServer(createDashboard({ harness: "test" }))
+  const server = createServer(createDashboard({
+    harness: "test",
+    catalogOptions: { force: true, fetchImpl: fakeCatalogFetch },
+  }))
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   const base = `http://127.0.0.1:${server.address().port}`
   try {
@@ -1189,6 +1195,8 @@ test("dashboard serves HTML and a read-only overview", async () => {
     assert.equal(overview.harness, "test")
     assert.equal(overview.health.summary.total, 1)
     assert.ok(Array.isArray(overview.doctor.issues))
+    assert.equal(overview.catalog.available, true)
+    assert.equal(overview.catalog.stale, false)
   } finally {
     await new Promise((resolve) => server.close(resolve))
     if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
@@ -1198,7 +1206,14 @@ test("dashboard serves HTML and a read-only overview", async () => {
 })
 
 test("dashboard token protects the API", async () => {
-  const server = createServer(createDashboard({ harness: "test", token: "secret" }))
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-dashboard-"))
+  process.env.LIFEGUARD_HOME = dir
+  const server = createServer(createDashboard({
+    harness: "test",
+    token: "secret",
+    catalogOptions: { force: true, fetchImpl: fakeCatalogFetch },
+  }))
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
   const base = `http://127.0.0.1:${server.address().port}`
   try {
@@ -1206,5 +1221,37 @@ test("dashboard token protects the API", async () => {
     assert.equal((await fetch(`${base}/api/overview?token=secret`)).status, 200)
   } finally {
     await new Promise((resolve) => server.close(resolve))
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("dashboard returns 200 with a partial overview when the catalog is unavailable", async () => {
+  const previousHome = process.env.LIFEGUARD_HOME
+  const dir = mkdtempSync(join(tmpdir(), "lifeguard-dashboard-"))
+  process.env.LIFEGUARD_HOME = dir
+  const server = createServer(createDashboard({
+    harness: "test",
+    catalogOptions: { force: true, fetchImpl: async () => { throw new Error("offline") } },
+  }))
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    const response = await fetch(`${base}/api/overview`)
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.catalog.available, false)
+    assert.equal(body.catalog.fetchedAt, null)
+    assert.ok(body.doctor.issues.some((issue) => issue.code === "catalog-unavailable"))
+    assert.equal(body.drift.skipped, "catalog unavailable")
+    const html = await (await fetch(base)).text()
+    assert.match(html, /catalog-banner/)
+    assert.match(html, /Katalog nedostupný/)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    if (previousHome === undefined) delete process.env.LIFEGUARD_HOME
+    else process.env.LIFEGUARD_HOME = previousHome
+    rmSync(dir, { recursive: true, force: true })
   }
 })

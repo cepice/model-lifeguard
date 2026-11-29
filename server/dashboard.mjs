@@ -5,14 +5,13 @@
 
 import { createServer } from "node:http"
 import { existsSync } from "node:fs"
-import { catalog, flatten, formatCost } from "../src/catalog.mjs"
+import { catalog, catalogInfo, flatten } from "../src/catalog.mjs"
 import { chainFromOpencodeConfig } from "../src/opencode-config.mjs"
 import { defaultPath, load, summary } from "../src/health.mjs"
-import { detect } from "../src/adapters/index.mjs"
-import { doctor } from "../src/doctor.mjs"
 import { reliabilityReport } from "../src/reliability.mjs"
+import { doctor } from "../src/doctor.mjs"
 import { aliasConfigPath, aliasReport, loadAliases } from "../src/aliases.mjs"
-import { policyPath, loadPolicy, policySummary } from "../src/policy.mjs"
+import { policyPath, loadPolicy } from "../src/policy.mjs"
 import { listAccounts, loadAccountConfig, loadSyncConfig } from "../src/sync-views.mjs"
 import { compareSnapshots, loadSnapshot, makeSnapshot } from "../src/drift.mjs"
 
@@ -36,6 +35,7 @@ small{color:var(--muted)}.empty{color:var(--muted);font-style:italic}
 </style></head><body>
 <header><h1>model-lifeguard</h1><div><button onclick="load()">Refresh</button> <a href="/api/overview">JSON</a></div></header>
 <main><div id="error" class="bad"></div>
+<div id="catalog-banner" class="warn" hidden></div>
 <div class="cards" id="cards"></div>
 <section><h2>Fallback chain</h2><div id="chain"></div></section>
 <section><h2>Reliability</h2><div id="reliability"></div></section>
@@ -63,6 +63,9 @@ async function load(){
     if(!r.ok)throw new Error('HTTP '+r.status);
     const d=await r.json();
     document.getElementById('error').textContent='';
+    const banner=document.getElementById('catalog-banner');
+    if(d.catalog.available){banner.hidden=true}
+    else{banner.hidden=false;banner.textContent='Katalog nedostupný'+(d.catalog.fetchedAt?' — data ze dne '+d.catalog.fetchedAt:' — žádná data')}
     const s=d.health.summary;
     const cards=document.getElementById('cards');cards.replaceChildren();
     [['Recorded',s.total],['Alive',s.alive.length],['Dead',s.dead.length],['Cooling down',s.blocked.length],['Chain',d.chain.length],['Policy',d.policy.enabled?'active':'default']]
@@ -99,11 +102,20 @@ function send(response, status, body, type = "application/json") {
   response.end(typeof body === "string" ? body : JSON.stringify(body))
 }
 
-async function overview({ harness, chain }) {
+async function overview({ harness, chain, catalogOptions = {} }) {
   const path = defaultPath(harness)
   const health = load(path)
-  const raw = await catalog()
-  const models = flatten(raw)
+  let models = []
+  let catalogState
+  try {
+    const raw = await catalog(catalogOptions)
+    const current = catalogInfo()
+    models = flatten(raw)
+    catalogState = { available: true, stale: current.stale, fetchedAt: current.fetchedAt }
+  } catch (error) {
+    if (error?.code !== "catalog-unavailable") throw error
+    catalogState = { available: false, stale: true, fetchedAt: null }
+  }
   const byKey = new Map(models.map((model) => [model.key, model]))
   const policy = existsSync(policyPath()) ? loadPolicy() : undefined
   const aliases = existsSync(aliasConfigPath()) ? loadAliases() : undefined
@@ -115,21 +127,24 @@ async function overview({ harness, chain }) {
     configuredProviders: undefined,
     policy,
     aliases,
+    catalogAvailable: catalogState.available,
   })
 
   const previous = loadSnapshot()
-  const current = makeSnapshot(models)
-  const drift = previous ? compareSnapshots(previous, current) : { previousAt: null, counts: { added: 0, removed: 0, changed: 0 } }
+  const drift = catalogState.available
+    ? compareSnapshots(previous, makeSnapshot(models))
+    : { previousAt: null, counts: { added: 0, removed: 0, changed: 0 }, skipped: "catalog unavailable" }
 
   return {
     generatedAt: new Date().toISOString(),
     harness,
     chain,
+    catalog: catalogState,
     health: { summary: summary(health), models: health.models },
     reliability: reliabilityReport(health).slice(0, 20),
     doctor: report,
-    aliasIssues: aliases ? aliasReport(chain, { models, aliases }) : [],
-    drift: { previousAt: drift.previousAt ?? null, counts: drift.counts },
+    aliasIssues: catalogState.available && aliases ? aliasReport(chain, { models, aliases }) : [],
+    drift: { previousAt: drift.previousAt ?? null, counts: drift.counts, skipped: drift.skipped ?? null },
     accounts: listAccounts(loadAccountConfig()),
     sync: loadSyncConfig(),
     policy: { enabled: Boolean(policy), rules: policy ?? {} },
@@ -137,7 +152,7 @@ async function overview({ harness, chain }) {
   }
 }
 
-export function createDashboard({ harness = "opencode", token } = {}) {
+export function createDashboard({ harness = "opencode", token, catalogOptions } = {}) {
   const chain = chainFromOpencodeConfig()
   const handler = async (request, response) => {
     if (token) {
@@ -160,7 +175,7 @@ export function createDashboard({ harness = "opencode", token } = {}) {
     }
     try {
       if (url.pathname === "/api/overview") {
-        send(response, 200, await overview({ harness, chain }))
+        send(response, 200, await overview({ harness, chain, catalogOptions }))
         return
       }
       if (url.pathname === "/api/health") {
