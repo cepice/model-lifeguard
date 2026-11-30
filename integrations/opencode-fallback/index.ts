@@ -17,6 +17,7 @@ import { join } from "node:path"
 
 const TAG = "[model-fallback]"
 const COOLDOWN_KEY = "cooldowns"
+const PROVIDER_COOLDOWN_KEY = "providerCooldowns"
 
 // Written by probe.mjs and by the model-lifeguard tool: which models actually
 // answered on the last test run.
@@ -99,6 +100,8 @@ type Options = {
   resume?: boolean
   maxResumes?: number
   retryDelayMs?: number
+  /** Delay before retrying on the next model after a quota failure. Defaults to 250ms. */
+  quotaRetryDelayMs?: number
   resumeText?: string
   quotaCooldownMs?: number
   rateCooldownMs?: number
@@ -157,6 +160,9 @@ export default Plugin.define({
     const resume = options.resume === true
     const maxResumes = options.maxResumes ?? 3
     const retryDelayMs = options.retryDelayMs ?? 3000
+    // A quota failure needs no backoff: the next model is tried at once, so the
+    // user does not watch "working" for seconds per dead entry in the chain.
+    const quotaRetryDelayMs = options.quotaRetryDelayMs ?? 250
     const quotaCooldownMs = options.quotaCooldownMs ?? 30 * 60_000
     const rateCooldownMs = options.rateCooldownMs ?? 2 * 60_000
     const skipUnconfigured = options.skipUnconfigured !== false
@@ -238,10 +244,18 @@ export default Plugin.define({
 
     // ---- cooldowns, shared across sessions and restarts ----
     const cooldowns = new Map<string, Cooldown>()
+    // A provider-level cooldown: an exhausted account fails for every model it
+    // serves. Without it the chain walks model by model through one dead
+    // provider, each costing a full retry delay while OpenCode shows "working".
+    const providerCooldowns = new Map<string, Cooldown>()
     try {
       const stored = (await storage?.get(COOLDOWN_KEY)) as Record<string, Cooldown> | undefined
       for (const [key, value] of Object.entries(stored ?? {})) {
         if (value && typeof value.until === "number" && value.until > Date.now()) cooldowns.set(key, value)
+      }
+      const storedProviders = (await storage?.get(PROVIDER_COOLDOWN_KEY)) as Record<string, Cooldown> | undefined
+      for (const [key, value] of Object.entries(storedProviders ?? {})) {
+        if (value && typeof value.until === "number" && value.until > Date.now()) providerCooldowns.set(key, value)
       }
     } catch (error) {
       log(`could not read cooldowns: ${String(error)}`)
@@ -254,13 +268,24 @@ export default Plugin.define({
       saveTimer = setTimeout(() => {
         const out: Record<string, Cooldown> = {}
         for (const [key, value] of cooldowns) if (value.until > Date.now()) out[key] = value
+        const providers: Record<string, Cooldown> = {}
+        for (const [key, value] of providerCooldowns) if (value.until > Date.now()) providers[key] = value
         void Promise.resolve(storage.set(COOLDOWN_KEY, out)).catch((error) =>
           log(`could not save cooldowns: ${String(error)}`),
+        )
+        void Promise.resolve(storage.set(PROVIDER_COOLDOWN_KEY, providers)).catch((error) =>
+          log(`could not save provider cooldowns: ${String(error)}`),
         )
       }, 200)
     }
 
+    const expired = (entry: Cooldown | undefined) => {
+      if (!entry) return undefined
+      return entry.until <= Date.now() ? undefined : entry
+    }
+
     const cooled = (model: Ref) => {
+      if (expired(providerCooldowns.get(model.providerID))) return true
       const entry = cooldowns.get(keyOf(model))
       if (!entry) return false
       if (entry.until <= Date.now()) {
@@ -270,15 +295,26 @@ export default Plugin.define({
       return true
     }
 
-    const cool = (model: Ref, kind: Kind) => {
+    /**
+     * Cool one model, and optionally its whole provider. A quota or auth
+     * failure is an account-level fact: every model on that provider fails the
+     * same way, so cooling only the model makes the next attempt wait again.
+     */
+    const cool = (model: Ref, kind: Kind, wholeProvider = false) => {
       const until = Date.now() + (kind === "quota" ? quotaCooldownMs : rateCooldownMs)
       cooldowns.set(keyOf(model), { until, reason: kind })
+      if (wholeProvider) providerCooldowns.set(model.providerID, { until, reason: kind })
       persist()
-      log(`${keyOf(model)} on cooldown for ~${Math.round((until - Date.now()) / 60_000)}m (${kind})`)
+      const scope = wholeProvider ? ` (whole provider ${model.providerID})` : ""
+      log(`${keyOf(model)} on cooldown for ~${Math.round((until - Date.now()) / 60_000)}m (${kind})${scope}`)
     }
 
     const warm = (model: Ref) => {
-      if (cooldowns.delete(keyOf(model))) persist()
+      let changed = false
+      if (cooldowns.delete(keyOf(model))) changed = true
+      // A model answering proves the account works again.
+      if (providerCooldowns.delete(model.providerID)) changed = true
+      if (changed) persist()
     }
 
     // ---- sessions the plugin must not touch ----
@@ -318,7 +354,16 @@ export default Plugin.define({
     // Always start at the top of the chain, so free models are preferred.
     const pickNext = (state: State, failed?: Ref, relax = false) => {
       if (failed) state.tried.add(keyOf(failed))
-      for (const candidate of chain) {
+      // A relaxed pick still prefers a provider that is not cooling down: an
+      // exhausted account should be the last thing tried, not the first.
+      const candidates = relax
+        ? [...chain].sort((a, b) => {
+            const aCooling = expired(providerCooldowns.get(a.providerID)) ? 1 : 0
+            const bCooling = expired(providerCooldowns.get(b.providerID)) ? 1 : 0
+            return aCooling - bCooling
+          })
+        : chain
+      for (const candidate of candidates) {
         const key = keyOf(candidate)
         if (state.tried.has(key)) continue
         if (available.size && !available.has(key)) continue
@@ -336,8 +381,15 @@ export default Plugin.define({
       const next = pickNext(state, failed)
       if (next) return next
       // Everything is cooling down or unconfigured: relax rather than stall.
+      // Prefer providers that are not in a provider-wide cooldown, so an
+      // exhausted account is not retried before the rest of the chain.
       const relaxed = pickNext(state, undefined, true)
-      if (relaxed) log("every candidate is cooling down or unconfigured, relaxing filters")
+      if (relaxed) {
+        const cooling = providerCooldowns.size
+          ? ` (provider cooldowns: ${[...providerCooldowns.keys()].join(", ")})`
+          : ""
+        log(`every candidate is cooling down or unconfigured, relaxing filters${cooling}`)
+      }
       return relaxed
     }
 
@@ -402,14 +454,17 @@ export default Plugin.define({
       // A 401 from a provider means its credentials are missing or rejected.
       // That is not going to fix itself, so treat it as a long outage.
       if (event.error?.status === 401) unusable.add(event.model.providerID)
-      cool(event.model, kind)
+      // Quota, credit, a dead key or a vanished model applies to the whole
+      // account, so cool the provider too and jump straight to the next one.
+      const wholeProvider = kind === "quota" || event.error?.status === 401
+      cool(event.model, kind, wholeProvider)
       if (state.switching) {
         // A switch is already in flight; retry without starting another one.
         event.decision = { retry: true, delay: retryDelayMs }
         return
       }
       const next = beginSwitch(event.sessionID, state, event.model)
-      if (next) event.decision = { retry: true, delay: retryDelayMs }
+      if (next) event.decision = { retry: true, delay: wholeProvider ? quotaRetryDelayMs : retryDelayMs }
     })
 
     const controller = new AbortController()
@@ -463,11 +518,17 @@ export default Plugin.define({
             const session = await ctx.session.get({ sessionID })
             const current = session?.model ? { providerID: session.model.providerID, id: session.model.id } : undefined
             if (!current) continue
-            const blocked = cooled(current) || unusable.has(current.providerID)
+            const providerBlocked = Boolean(expired(providerCooldowns.get(current.providerID)))
+            const blocked = providerBlocked || cooled(current) || unusable.has(current.providerID)
             if (!blocked) continue
             if (userPicked.get(sessionID) === keyOf(current)) continue
             const next = await switchTo(sessionID, state, current)
-            if (next) log(`session ${sessionID}: skipped unusable model at start`)
+            if (next) {
+              const why = providerBlocked
+                ? `provider ${current.providerID} is cooling down`
+                : "model is cooling down or has no credentials"
+              log(`session ${sessionID}: skipped ${keyOf(current)} at start (${why})`)
+            }
           } catch (error) {
             log(`preflight failed: ${String(error)}`)
           }
@@ -497,7 +558,10 @@ export default Plugin.define({
           continue
         }
         seenResumes.add(failureID)
-        if (state.current) cool(state.current, kind)
+        if (state.current) {
+          const wholeProvider = kind === "quota" || event.data?.error?.status === 401
+          cool(state.current, kind, wholeProvider)
+        }
         if (state.resumes >= maxResumes) {
           log(`session ${sessionID}: resume limit reached, leaving it stopped`)
           continue

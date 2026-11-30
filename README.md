@@ -454,6 +454,13 @@ cooling-down candidates.
 
 `resume` is **off by default**: the plugin does not add "Continue the task"
 messages to the chat. The retry hook switches model and retries the same step.
+
+An exhausted account fails for every model it serves, so a quota, credit, auth
+or gone-model error cools the **whole provider**, not just that model. The next
+attempt waits `quotaRetryDelayMs` (default 250 ms) instead of the usual retry
+delay, and a relaxed pick prefers providers that are not cooling down. Before
+this, the chain walked through every `opencode-go` model at three seconds each
+while OpenCode kept showing "working".
 If you explicitly enable `resume`, duplicate failure events are ignored so the
 same prompt is not queued twice. See
 `integrations/opencode-fallback/README.md`.
@@ -684,7 +691,7 @@ are no write endpoints.
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v1.4.0
+- uses: cepice/model-lifeguard@v1.4.1
   with:
     command: doctor
     args: "--json"

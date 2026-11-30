@@ -76,6 +76,21 @@ Během běhu `lifeguard probe` existuje `~/.model-lifeguard/probe.lock` a plugin
 se úplně vypne. Bez toho by testovací session byla přesměrována na jiný model a
 test by nemohl zjistit, že promo model zase ožil.
 
+## Vyčerpaný kredit a celý provider
+
+Kvóta, kredit, mrtvý klíč nebo zmizelý model nejsou vlastnost jednoho modelu,
+ale celého účtu. Plugin proto u těchto chyb chladí **celého providera**, ne jen
+model. Dřív řetěz procházel `opencode-go` model po modelu, každý čekal tři
+sekundy a OpenCode celou dobu ukazoval „working“.
+
+Nově:
+
+- `providerCooldowns` drží blokaci pro celého providera (výchozí 30 minut),
+- přepnutí po kvótě čeká jen `quotaRetryDelayMs` (výchozí 250 ms), ne 3 s,
+- při relaxaci filtru se nejdřív zkusí provider, který v cooldownu není,
+- úspěšná odpověď cooldown providera zruší,
+- při startu session se přeskočí model z blokovaného providera.
+
 ## Známé chování
 
 - Plugin reaguje na **chyby** providera. Model, který odpovídá, ale špatně,

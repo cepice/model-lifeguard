@@ -152,7 +152,9 @@ when a provider fails. It reads the health file and skips dead or cooling-down
 models. `resume` is off by default, so it never injects a "Continue the task"
 message into the chat; switching happens inside the retry hook. If explicitly
 enabled, duplicate failure events are ignored so the same prompt is not queued
-twice.
+twice. A quota, credit, auth or gone-model error cools the whole provider, not
+only one model, so an exhausted account is not retried model by model while the
+UI shows "working".
 
 `public` compares a model with published SWE-bench Verified and LiveCodeBench
 scores without running those benchmarks. Matching is conservative; ambiguous
