@@ -1,13 +1,15 @@
 // Adapter registry. Adding a harness means adding one factory here.
 
 import { create as opencode } from "./opencode.mjs"
-import { createClaude, createCodex, createPi } from "./cli.mjs"
+import { createClaude, createCodex, createGemini, createGoose, createPi } from "./cli.mjs"
 
 const FACTORIES = {
   opencode,
   codex: createCodex,
   claude: createClaude,
   pi: createPi,
+  gemini: createGemini,
+  goose: createGoose,
 }
 
 export function known() {

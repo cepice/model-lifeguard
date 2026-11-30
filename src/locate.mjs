@@ -65,6 +65,16 @@ export function findDsh() {
   return onPath("dsh") ?? onPath("dsh.cmd")
 }
 
+/** Gemini CLI in headless mode. */
+export function findGemini() {
+  return onPath("gemini") ?? onPath("gemini.cmd")
+}
+
+/** Goose runs a single headless task with `goose run -t`. */
+export function findGoose() {
+  return onPath("goose") ?? onPath("goose.exe")
+}
+
 /** Run a command and capture everything, never throwing on a non-zero exit. */
 export function run(command, args, { timeoutMs = 90_000, cwd } = {}) {
   try {

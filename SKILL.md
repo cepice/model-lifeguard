@@ -41,7 +41,7 @@ lifeguard alias check             # resolve renamed model IDs in a chain
 lifeguard sync status             # private multi-machine health sync
 lifeguard dashboard               # local read-only web view
 lifeguard mcp                   # expose diagnostics over MCP stdio
-lifeguard harnesses             # which harnesses are installed (opencode, codex, claude, pi)
+lifeguard harnesses             # which harnesses are installed (opencode, codex, claude, pi, gemini, goose)
 ```
 
 If `lifeguard` is not installed, run it with `npx model-lifeguard <command>`.

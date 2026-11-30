@@ -517,11 +517,12 @@ test("shadow starts after the failed model when --from is given", () => {
   assert.equal(report.selected.key, "acme/two")
 })
 
-test("the adapter registry knows Pi and rejects an unknown harness", () => {
-  assert.ok(known().includes("pi"))
-  assert.ok(known().includes("opencode"))
+test("the adapter registry knows every supported harness", () => {
+  for (const id of ["opencode", "codex", "claude", "pi", "gemini", "goose"]) {
+    assert.ok(known().includes(id), `${id} should be registered`)
+  }
   assert.throws(() => get("not-a-harness"), /unknown harness/)
-  // Pi is not installed in CI, so get() must report it as unavailable.
+  // None of the CLI harnesses is installed in CI, so get() must say so.
   assert.throws(() => get("pi"), /not installed or not on PATH/)
 })
 
