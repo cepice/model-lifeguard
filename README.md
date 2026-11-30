@@ -42,7 +42,16 @@ a harness, so it measures what you would actually get.
 | OpenCode | server HTTP API, one session per model | working |
 | Codex | `codex exec -m <model>` | working |
 | [CC] | `claude -p --model <model>` | working |
+| Pi | `pi --print --model <model> <prompt>` | working |
+| [DSH] | no per-run model override | diagnostics only |
+| T3 Code | a control surface, not a harness | use the harness below it |
 | anything else | one adapter file, ~60 lines | [add one](src/adapters/) |
+
+Pi's print mode prints the final answer and exits, which fits the same one-shot
+shape as Codex and [CC]. [DSH] is detected but not probed: its headless profile
+uses the composed default model and has no per-run `--model` flag, so a probe
+would test the wrong model. T3 Code drives other harnesses, so configure the
+harness it runs rather than T3 itself.
 
 Adding a harness means adding one factory to `src/adapters/index.mjs`.
 
@@ -691,7 +700,7 @@ are no write endpoints.
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v1.4.1
+- uses: cepice/model-lifeguard@v1.5.0
   with:
     command: doctor
     args: "--json"

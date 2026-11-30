@@ -5,7 +5,7 @@
 // cannot be probed through a server API, so each test costs a process start.
 
 import { classifyText, looksAnswered } from "../errors.mjs"
-import { findClaude, findCodex, run } from "../locate.mjs"
+import { findClaude, findCodex, findPi, run } from "../locate.mjs"
 
 const PROMPT = "Reply with only: OK"
 
@@ -46,6 +46,32 @@ export function createCodex() {
       const verdict = classifyText(text)
       // A non-zero exit with no recognisable provider error is inconclusive:
       // it may be a sandbox, a git check or an auth flow, not a dead model.
+      if (verdict.ok === undefined && result.code !== 0) {
+        return { ok: undefined, reason: `exit-${result.code}`, detail: text.slice(0, 200) }
+      }
+      return verdict
+    },
+  })
+}
+
+/**
+ * Pi's print mode writes the final answer to stdout and exits. A failed or
+ * aborted response exits nonzero and writes diagnostics to stderr, which is
+ * exactly the shape the other one-shot adapters already handle.
+ */
+export function createPi() {
+  const binary = findPi()
+  if (!binary) return undefined
+  return makeCLIAdapter({
+    id: "pi",
+    binary,
+    args: (model, prompt) => ["--print", "--model", model.id, prompt],
+    parse: (result) => {
+      const text = `${result.stdout}\n${result.stderr}`
+      if (result.code === 0 && looksAnswered(result.stdout)) return { ok: true }
+      const verdict = classifyText(text)
+      // A nonzero exit with no recognisable provider error is inconclusive:
+      // it may be a missing credential or a sandbox, not a dead model.
       if (verdict.ok === undefined && result.code !== 0) {
         return { ok: undefined, reason: `exit-${result.code}`, detail: text.slice(0, 200) }
       }

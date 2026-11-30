@@ -14,6 +14,7 @@ import { blockedUntil, formatCountdown, quotaState, retryAfterMs } from "../src/
 import { compareSnapshots, makeSnapshot } from "../src/drift.mjs"
 import { shadow } from "../src/shadow.mjs"
 import { handleRequest, TOOLS, RESOURCES, PROMPTS } from "../src/mcp.mjs"
+import { get, known } from "../src/adapters/index.mjs"
 import { formatDriftNotification, formatHealthNotification, sendNtfy, sendWebhook, sendNotification, sendDesktop } from "../src/notify.mjs"
 import { buildFeed, defaultFeedConfig, feedSummary, loadFeedConfig, mergeFeed, publishFeed, reasonCategory, sanitizeFeedPayload, saveFeedConfig } from "../src/feed.mjs"
 import { createAggregator, startAggregator } from "../server/aggregator.mjs"
@@ -514,6 +515,14 @@ test("shadow starts after the failed model when --from is given", () => {
   ]
   const report = shadow({ chain: ["acme/one", "acme/two"], models, from: "acme/one" })
   assert.equal(report.selected.key, "acme/two")
+})
+
+test("the adapter registry knows Pi and rejects an unknown harness", () => {
+  assert.ok(known().includes("pi"))
+  assert.ok(known().includes("opencode"))
+  assert.throws(() => get("not-a-harness"), /unknown harness/)
+  // Pi is not installed in CI, so get() must report it as unavailable.
+  assert.throws(() => get("pi"), /not installed or not on PATH/)
 })
 
 test("MCP initialize advertises tools, resources and prompts", async () => {

@@ -51,6 +51,20 @@ export function findClaude() {
   return onPath("claude") ?? onPath("claude.cmd")
 }
 
+/** Pi is a minimal coding agent with a one-shot print mode. */
+export function findPi() {
+  return onPath("pi") ?? onPath("pi.cmd")
+}
+
+/**
+ * DSH has no per-run model override: its headless profile uses the composed
+ * default model. It is still worth detecting so the user can be told that,
+ * instead of silently probing the wrong model.
+ */
+export function findDsh() {
+  return onPath("dsh") ?? onPath("dsh.cmd")
+}
+
 /** Run a command and capture everything, never throwing on a non-zero exit. */
 export function run(command, args, { timeoutMs = 90_000, cwd } = {}) {
   try {
