@@ -1,0 +1,526 @@
+import { Plugin } from "@opencode/plugin"
+import { existsSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
+
+// Automatic model fallback for OpenCode.
+//
+// Order: free models first (Token Harbor -> OpenRouter -> OpenCode), then the
+// cheapest paid ones (Refuseless / Token Harbor / OpenCode before OpenRouter).
+//
+//   retry hook                 - switch model, retry the same step
+//   session.execution.failed   - switch model, queue a "continue" prompt
+//   session.execution.started  - skip a model already known to be out of quota
+//
+// A provider with no credentials is skipped without spending a request, so it
+// costs nothing to keep it first in the chain until you add its key.
+
+const TAG = "[model-fallback]"
+const COOLDOWN_KEY = "cooldowns"
+
+// Written by probe.mjs and by the model-lifeguard tool: which models actually
+// answered on the last test run.
+const LIFEGUARD_DIR = process.env.LIFEGUARD_HOME ?? join(homedir(), ".model-lifeguard")
+const HEALTH_FILES = [
+  join(LIFEGUARD_DIR, "health-opencode.json"),
+  // Older standalone model-fallback installs wrote here. Keeping it as a
+  // fallback means upgrading does not throw away the last known verdicts.
+  join(homedir(), ".config", "opencode", "model-fallback", "health.json"),
+]
+
+// While this file exists the plugin stands down completely. A probe creates it
+// so its test sessions reach their target model and fail on their own, which is
+// the only way to see that a promo model has come back. A file is used rather
+// than a session title because the check must be synchronous and race-free.
+const LIFEGUARD_LOCK = join(LIFEGUARD_DIR, "probe.lock")
+const LEGACY_LOCK = join(homedir(), ".config", "opencode", "model-fallback", "probe.lock")
+const isLocked = () => existsSync(LIFEGUARD_LOCK) || existsSync(LEGACY_LOCK)
+
+// Nine entries: OpenCode's retry schedule allows ten attempts per step, so a
+// longer chain would hit that ceiling before reaching the paid models.
+const DEFAULT_CHAIN = [
+  // --- free: OpenCode Go (promo models, tested weekly) ---
+  "opencode-go/hungerg-free",
+  "opencode-go/hy4-flash-free",
+  "opencode-go/beam-free",
+  "opencode-go/iceman-contributor-free",
+  // --- free: Token Harbor ---
+  "tokenharbor/deepseek-v4.1-flash:free",
+  "tokenharbor/mimo-v2.6-flash:free",
+  // --- free: OpenRouter ---
+  "openrouter/google/gemma-4-31b-it:free",
+  // --- free: OpenCode ---
+  "opencode/deepseek-v4.1-flash-free",
+  // --- paid: cheapest first, Refuseless / Token Harbor / OpenCode before OpenRouter ---
+  "refuseless/deepseek-v4.1-flash-fast", // 0.01 / 0.08
+  "refuseless/minimax-m3.1-flash", // 0.02 / 0.08
+  "openrouter/~z-ai/glm-flash-latest", // 0.036 / 0.082
+]
+
+// Out of quota, out of credit, dead key, model gone. Worth a long cooldown.
+const QUOTA_MESSAGE = [
+  /quota/i,
+  /credit/i,
+  /balance/i,
+  /billing/i,
+  /payment/i,
+  /usage limit/i,
+  /limit reached/i,
+  /daily limit/i,
+  /insufficient/i,
+  /exhausted/i,
+  /no such model/i,
+  /model[^.]{0,20}not found/i,
+  /invalid api key/i,
+  /unauthori[sz]ed/i,
+  /forbidden/i,
+]
+
+// Transient: the same model may work again shortly.
+const RATE_MESSAGE = [/rate.?limit/i, /too many requests/i, /overloaded/i, /capacity/i, /unavailable/i, /timeout/i]
+
+// Not a provider problem. Never switch on these.
+const SKIP_MESSAGE = [
+  /context (length|window)/i,
+  /maximum context/i,
+  /too many tokens/i,
+  /prompt is too long/i,
+  /content (policy|filter)/i,
+  /abort(ed)?/i,
+  /cancell?ed/i,
+]
+
+type Kind = "quota" | "rate"
+
+type Ref = { providerID: string; id: string; variant?: string }
+
+type Options = {
+  chain?: string[]
+  resume?: boolean
+  maxResumes?: number
+  retryDelayMs?: number
+  resumeText?: string
+  quotaCooldownMs?: number
+  rateCooldownMs?: number
+  skipUnconfigured?: boolean
+  /** Skip models the weekly probe recorded as dead. Defaults to true. */
+  useHealth?: boolean
+  /** Ignore health.json older than this. Defaults to 21 days. */
+  healthMaxAgeMs?: number
+}
+
+type Cooldown = { until: number; reason: string }
+
+function log(message: string) {
+  console.log(`${TAG} ${message}`)
+}
+
+function parseRef(value: string): Ref | undefined {
+  const slash = value.indexOf("/")
+  if (slash <= 0 || slash === value.length - 1) return undefined
+  const providerID = value.slice(0, slash)
+  const rest = value.slice(slash + 1)
+  const hash = rest.indexOf("#")
+  if (hash < 0) return { providerID, id: rest }
+  return { providerID, id: rest.slice(0, hash), variant: rest.slice(hash + 1) }
+}
+
+function keyOf(model: Ref) {
+  return `${model.providerID}/${model.id}`
+}
+
+function messageOf(error: any) {
+  return [error?.type, error?.message, error?.response?.body].filter((p) => typeof p === "string").join(" ")
+}
+
+function classify(error: any): Kind | undefined {
+  if (!error) return undefined
+  const message = messageOf(error)
+  if (SKIP_MESSAGE.some((p) => p.test(message))) return undefined
+  const status = typeof error.status === "number" ? error.status : undefined
+  // A dead key or a vanished model stays broken for a long time.
+  if (status === 401 || status === 402 || status === 403 || status === 404) return "quota"
+  if (QUOTA_MESSAGE.some((p) => p.test(message))) return "quota"
+  if (status === 429) return "rate"
+  if (status !== undefined && status >= 500) return "rate"
+  if (RATE_MESSAGE.some((p) => p.test(message))) return "rate"
+  return undefined
+}
+
+export default Plugin.define({
+  id: "model-fallback",
+  async setup(ctx) {
+    const options = (ctx.options ?? {}) as Options
+    const chain = (options.chain?.length ? options.chain : DEFAULT_CHAIN)
+      .map(parseRef)
+      .filter((ref): ref is Ref => ref !== undefined)
+    const resume = options.resume === true
+    const maxResumes = options.maxResumes ?? 3
+    const retryDelayMs = options.retryDelayMs ?? 3000
+    const quotaCooldownMs = options.quotaCooldownMs ?? 30 * 60_000
+    const rateCooldownMs = options.rateCooldownMs ?? 2 * 60_000
+    const skipUnconfigured = options.skipUnconfigured !== false
+    const resumeText =
+      options.resumeText ??
+      "Continue the task exactly where you left off. The previous model request failed (rate limit, quota, or model unavailable) and the session has been switched to another model. Do not repeat work that is already done."
+
+    if (!chain.length) {
+      log("no usable models in chain, plugin disabled")
+      return
+    }
+
+    log(`ready: ${chain.map(keyOf).join(" -> ")}`)
+
+    // ---- models that failed the last weekly probe ----
+    // probe.mjs writes health.json; a model recorded as dead is skipped until a
+    // later run says otherwise. Stale data is ignored so an old probe cannot
+    // permanently disable a model that has since come back.
+    const dead = new Set<string>()
+    let healthCheckedAt: string | undefined
+    const healthMaxAgeMs = options.healthMaxAgeMs ?? 21 * 24 * 60 * 60_000
+    const refreshHealth = () => {
+      if (options.useHealth === false) return
+      try {
+        // Newest readable file wins, so either tool can update the plugin.
+        const readable = HEALTH_FILES.filter((file) => existsSync(file))
+          .map((file) => {
+            try {
+              return { file, raw: JSON.parse(readFileSync(file, "utf8")) }
+            } catch {
+              return undefined
+            }
+          })
+          .filter((entry): entry is { file: string; raw: any } => entry !== undefined)
+          .sort((a, b) => Date.parse(b.raw?.checkedAt ?? "") - Date.parse(a.raw?.checkedAt ?? ""))
+        const newest = readable[0]
+        if (!newest) return
+        const raw = newest.raw as { checkedAt?: string; models?: Record<string, { ok?: boolean }> }
+        if (raw.checkedAt) {
+          const age = Date.now() - new Date(raw.checkedAt).getTime()
+          if (Number.isFinite(age) && age > healthMaxAgeMs) {
+            log(`health data is stale (${Math.round(age / 86_400_000)}d), ignoring it`)
+            return
+          }
+          healthCheckedAt = raw.checkedAt
+        }
+        dead.clear()
+        for (const [key, entry] of Object.entries(raw.models ?? {})) {
+          if (entry && entry.ok === false) dead.add(key)
+        }
+        if (dead.size) log(`probe marked ${dead.size} model(s) dead`)
+      } catch (error) {
+        log(`could not read health data: ${String(error)}`)
+      }
+    }
+    refreshHealth()
+
+    // ---- providers with no credentials ----
+    // A provider with no active connection cannot answer, so it is skipped for
+    // free. That keeps it first in the chain before its key is added.
+    const storage = ctx.storage
+    const unusable = new Set<string>()
+    const refreshIntegrations = async () => {
+      if (!skipUnconfigured) return
+      const providers = [...new Set(chain.map((ref) => ref.providerID))]
+      for (const providerID of providers) {
+        try {
+          const active = await ctx.integration.connection.active(providerID)
+          if (active) unusable.delete(providerID)
+          else unusable.add(providerID)
+        } catch {
+          // Unknown provider IDs and built-ins without an integration entry stay usable.
+          unusable.delete(providerID)
+        }
+      }
+      if (unusable.size) log(`no credentials, skipping: ${[...unusable].join(", ")}`)
+    }
+    await refreshIntegrations()
+
+    // ---- cooldowns, shared across sessions and restarts ----
+    const cooldowns = new Map<string, Cooldown>()
+    try {
+      const stored = (await storage?.get(COOLDOWN_KEY)) as Record<string, Cooldown> | undefined
+      for (const [key, value] of Object.entries(stored ?? {})) {
+        if (value && typeof value.until === "number" && value.until > Date.now()) cooldowns.set(key, value)
+      }
+    } catch (error) {
+      log(`could not read cooldowns: ${String(error)}`)
+    }
+
+    let saveTimer: ReturnType<typeof setTimeout> | undefined
+    const persist = () => {
+      if (!storage) return
+      if (saveTimer) clearTimeout(saveTimer)
+      saveTimer = setTimeout(() => {
+        const out: Record<string, Cooldown> = {}
+        for (const [key, value] of cooldowns) if (value.until > Date.now()) out[key] = value
+        void Promise.resolve(storage.set(COOLDOWN_KEY, out)).catch((error) =>
+          log(`could not save cooldowns: ${String(error)}`),
+        )
+      }, 200)
+    }
+
+    const cooled = (model: Ref) => {
+      const entry = cooldowns.get(keyOf(model))
+      if (!entry) return false
+      if (entry.until <= Date.now()) {
+        cooldowns.delete(keyOf(model))
+        return false
+      }
+      return true
+    }
+
+    const cool = (model: Ref, kind: Kind) => {
+      const until = Date.now() + (kind === "quota" ? quotaCooldownMs : rateCooldownMs)
+      cooldowns.set(keyOf(model), { until, reason: kind })
+      persist()
+      log(`${keyOf(model)} on cooldown for ~${Math.round((until - Date.now()) / 60_000)}m (${kind})`)
+    }
+
+    const warm = (model: Ref) => {
+      if (cooldowns.delete(keyOf(model))) persist()
+    }
+
+    // ---- sessions the plugin must not touch ----
+    // probe.mjs holds a lock file for the duration of its run, so the check is
+    // synchronous and cannot race with a retry hook.
+
+    // ---- per-session state ----
+    type State = {
+      tried: Set<string>
+      current?: Ref
+      resumes: number
+      startedAt: number
+      /** Serializes switches so two events cannot ping-pong between models. */
+      switching: boolean
+    }
+    const states = new Map<string, State>()
+    const stateFor = (sessionID: string): State => {
+      let state = states.get(sessionID)
+      if (!state || Date.now() - state.startedAt > 10 * 60_000) {
+        state = { tried: new Set(), resumes: 0, startedAt: Date.now(), switching: false }
+        states.set(sessionID, state)
+      }
+      return state
+    }
+
+    // Models that exist right now, so the retry hook can pick one synchronously.
+    let available = new Set<string>()
+    const refreshAvailable = async () => {
+      try {
+        available = new Set((await ctx.model.list()).map((entry: any) => `${entry.providerID}/${entry.id}`))
+      } catch (error) {
+        log(`could not list models: ${String(error)}`)
+      }
+    }
+    await refreshAvailable()
+
+    // Always start at the top of the chain, so free models are preferred.
+    const pickNext = (state: State, failed?: Ref, relax = false) => {
+      if (failed) state.tried.add(keyOf(failed))
+      for (const candidate of chain) {
+        const key = keyOf(candidate)
+        if (state.tried.has(key)) continue
+        if (available.size && !available.has(key)) continue
+        if (!relax && cooled(candidate)) continue
+        if (!relax && unusable.has(candidate.providerID)) continue
+        // The last weekly probe said this model does not answer. A relaxed pick
+        // may still take it, so the chain is never left completely empty.
+        if (!relax && dead.has(key)) continue
+        return candidate
+      }
+      return undefined
+    }
+
+    const choose = (state: State, failed?: Ref) => {
+      const next = pickNext(state, failed)
+      if (next) return next
+      // Everything is cooling down or unconfigured: relax rather than stall.
+      const relaxed = pickNext(state, undefined, true)
+      if (relaxed) log("every candidate is cooling down or unconfigured, relaxing filters")
+      return relaxed
+    }
+
+    // A model the user picked by hand wins over the chain, even while cooling down.
+    const userPicked = new Map<string, string>()
+    const mine = new Map<string, { key: string; at: number }>()
+    const noteOwnSwitch = (sessionID: string, model: Ref) => mine.set(sessionID, { key: keyOf(model), at: Date.now() })
+
+    const beginSwitch = (sessionID: string, state: State, failed?: Ref) => {
+      const next = choose(state, failed)
+      if (!next) {
+        log(`no fallback left for ${sessionID}`)
+        return undefined
+      }
+      state.tried.add(keyOf(next))
+      state.current = next
+      state.switching = true
+      noteOwnSwitch(sessionID, next)
+      void ctx.session
+        .switchModel({ sessionID, model: { providerID: next.providerID, id: next.id } as any })
+        .catch((error) => log(`switch failed: ${String(error)}`))
+      log(`session ${sessionID}: ${failed ? keyOf(failed) : "current"} -> ${keyOf(next)}`)
+      return next
+    }
+
+    const switchTo = async (sessionID: string, state: State, failed?: Ref) => {
+      const next = choose(state, failed)
+      if (!next) {
+        log(`no fallback left for ${sessionID}`)
+        return undefined
+      }
+      state.tried.add(keyOf(next))
+      state.current = next
+      noteOwnSwitch(sessionID, next)
+      try {
+        await ctx.session.switchModel({ sessionID, model: { providerID: next.providerID, id: next.id } as any })
+      } catch (error) {
+        log(`switch failed: ${String(error)}`)
+        return undefined
+      }
+      log(`session ${sessionID}: ${failed ? keyOf(failed) : "current"} -> ${keyOf(next)}`)
+      return next
+    }
+
+    // Remember which model each request resolved, for the safety net.
+    await ctx.session.hook("experimental.model.resolve", (event) => {
+      if (event.kind !== "primary" && event.kind !== "compaction") return
+      const state = stateFor(event.sessionID)
+      state.current = { providerID: event.model.providerID, id: event.model.id }
+      // The request is actually running, so any in-flight switch has landed.
+      state.switching = false
+    })
+
+    // Fast path: cool the dead model, switch, and retry the same step.
+    await ctx.session.hook("retry", (event) => {
+      const kind = classify(event.error)
+      if (!kind) return
+      if (event.attempt > chain.length + 2) return
+      // Probe sessions must fail on their own so the test sees the real error.
+      if (isLocked()) return
+      const state = stateFor(event.sessionID)
+      // A 401 from a provider means its credentials are missing or rejected.
+      // That is not going to fix itself, so treat it as a long outage.
+      if (event.error?.status === 401) unusable.add(event.model.providerID)
+      cool(event.model, kind)
+      if (state.switching) {
+        // A switch is already in flight; retry without starting another one.
+        event.decision = { retry: true, delay: retryDelayMs }
+        return
+      }
+      const next = beginSwitch(event.sessionID, state, event.model)
+      if (next) event.decision = { retry: true, delay: retryDelayMs }
+    })
+
+    const controller = new AbortController()
+    // A failed execution can be delivered more than once after a config reload.
+    // Resume prompts are visible in the chat, so never queue the same one twice.
+    const seenResumes = new Set<string>()
+
+    if (!resume) return () => controller.abort()
+
+    // Safety net: OpenCode gave up, so switch and continue the work.
+    void (async () => {
+      for await (const event of ctx.event.subscribe({
+        types: [
+          "session.execution.failed",
+          "session.execution.succeeded",
+          "session.execution.started",
+          "session.model.selected",
+          "model.updated",
+          "integration.updated",
+        ],
+        signal: controller.signal,
+      })) {
+        if (event.type === "model.updated") {
+          void refreshAvailable()
+          continue
+        }
+        if (event.type === "integration.updated") {
+          // A key was added or removed; unconfigured providers may have changed.
+          void refreshIntegrations()
+          continue
+        }
+
+        const sessionID = event.data.sessionID
+        // A probe session must reach its target model, dead or not, so the weekly
+        // test can notice a promo model coming back. Leave it completely alone.
+        if (isLocked()) continue
+        const state = stateFor(sessionID)
+
+        if (event.type === "session.model.selected") {
+          const key = keyOf(event.data.model as Ref)
+          const own = mine.get(sessionID)
+          if (own && own.key === key && Date.now() - own.at < 5_000) mine.delete(sessionID)
+          else userPicked.set(sessionID, key)
+          continue
+        }
+
+        if (event.type === "session.execution.started") {
+          // Skip a model already known to be unusable, so a new chat does not
+          // spend its first request on a provider that cannot answer.
+          try {
+            const session = await ctx.session.get({ sessionID })
+            const current = session?.model ? { providerID: session.model.providerID, id: session.model.id } : undefined
+            if (!current) continue
+            const blocked = cooled(current) || unusable.has(current.providerID)
+            if (!blocked) continue
+            if (userPicked.get(sessionID) === keyOf(current)) continue
+            const next = await switchTo(sessionID, state, current)
+            if (next) log(`session ${sessionID}: skipped unusable model at start`)
+          } catch (error) {
+            log(`preflight failed: ${String(error)}`)
+          }
+          continue
+        }
+
+        if (event.type === "session.execution.succeeded") {
+          // The model that just worked is healthy again.
+          if (state.current) warm(state.current)
+          states.delete(sessionID)
+          continue
+        }
+
+        const kind = classify(event.data.error)
+        if (!kind) continue
+        const error = event.data?.error
+        const failureID = [
+          sessionID,
+          error?.type ?? "",
+          error?.message ?? "",
+          error?.status ?? "",
+          state.current ? keyOf(state.current) : "",
+          Math.floor((event.created ?? Date.now()) / 1000),
+        ].join("|")
+        if (seenResumes.has(failureID)) {
+          log(`session ${sessionID}: duplicate failure, skipping resume`)
+          continue
+        }
+        seenResumes.add(failureID)
+        if (state.current) cool(state.current, kind)
+        if (state.resumes >= maxResumes) {
+          log(`session ${sessionID}: resume limit reached, leaving it stopped`)
+          continue
+        }
+        state.resumes++
+        try {
+          if (!state.current) {
+            const session = await ctx.session.get({ sessionID })
+            if (session?.model) state.current = { providerID: session.model.providerID, id: session.model.id }
+          }
+          const next = await switchTo(sessionID, state, state.current)
+          if (!next) continue
+          await ctx.session.prompt({ sessionID, text: resumeText, delivery: "queue" })
+          log(`session ${sessionID}: resumed on ${keyOf(next)}`)
+        } catch (error) {
+          log(`resume failed: ${String(error)}`)
+        }
+      }
+    })().catch((error) => log(`event stream stopped: ${String(error)}`))
+
+    return () => {
+      if (saveTimer) clearTimeout(saveTimer)
+      controller.abort()
+    }
+  },
+})

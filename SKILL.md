@@ -147,6 +147,13 @@ reliability; idle outcomes feed a separate real-task quality history. It ignores
 synthetic probe sessions and never stores prompts, responses, project names or
 raw provider errors.
 
+The optional `integrations/opencode-fallback` plugin switches models silently
+when a provider fails. It reads the health file and skips dead or cooling-down
+models. `resume` is off by default, so it never injects a "Continue the task"
+message into the chat; switching happens inside the retry hook. If explicitly
+enabled, duplicate failure events are ignored so the same prompt is not queued
+twice.
+
 `public` compares a model with published SWE-bench Verified and LiveCodeBench
 scores without running those benchmarks. Matching is conservative; ambiguous
 leaderboard names require `--benchmark-model`. Use `--save` to store reference

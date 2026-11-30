@@ -432,6 +432,32 @@ are serialized and each event is recorded once per process.
 
 See `integrations/opencode/README.md`.
 
+## Automatic model fallback (optional)
+
+`integrations/opencode-fallback` switches OpenCode to the next model when a
+provider fails. It reads the same health file as the CLI and skips dead or
+cooling-down candidates.
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./integrations/opencode-fallback",
+      "options": {
+        "chain": ["provider/model", "provider/fallback"],
+        "resume": false
+      }
+    }
+  ]
+}
+```
+
+`resume` is **off by default**: the plugin does not add "Continue the task"
+messages to the chat. The retry hook switches model and retries the same step.
+If you explicitly enable `resume`, duplicate failure events are ignored so the
+same prompt is not queued twice. See
+`integrations/opencode-fallback/README.md`.
+
 ## Quota API and account pools
 
 API keys stay in environment variables. `accounts.json` stores only local labels
@@ -658,7 +684,7 @@ are no write endpoints.
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v1.3.0
+- uses: cepice/model-lifeguard@v1.4.0
   with:
     command: doctor
     args: "--json"
