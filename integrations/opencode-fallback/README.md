@@ -91,6 +91,34 @@ Nově:
 - úspěšná odpověď cooldown providera zruší,
 - při startu session se přeskočí model z blokovaného providera.
 
+## Ručně zvolený model a placený tarif
+
+Plugin respektuje dvě věci, které si uživatel zvolil sám:
+
+- `respectUserChoice` (výchozí **true**) — model vybraný ručně v pickeru se
+  nepřepíná, ani když selže. Plugin chybu jen zaloguje a nechá rozhodnutí na
+  tobě.
+- `neverDowngradeToFree` (výchozí **true**) — z placeného modelu se nikdy
+  nepřejde na free. Free model je jiná kvalitativní třída, takže tichý přesun
+  by změnil odpověď, za kterou platíš. Když není jiný placený kandidát, plugin
+  zůstane na současném modelu a jen to zaloguje.
+
+Vypnout jde obojí v `opencode.json`:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./integrations/opencode-fallback",
+      "options": {
+        "respectUserChoice": false,
+        "neverDowngradeToFree": false
+      }
+    }
+  ]
+}
+```
+
 ## Známé chování
 
 - Plugin reaguje na **chyby** providera. Model, který odpovídá, ale špatně,

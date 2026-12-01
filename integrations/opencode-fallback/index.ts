@@ -110,6 +110,17 @@ type Options = {
   useHealth?: boolean
   /** Ignore health.json older than this. Defaults to 21 days. */
   healthMaxAgeMs?: number
+  /**
+   * Never switch away from a model the user picked by hand. Defaults to true:
+   * an explicit choice is the user's, and the plugin must not override it.
+   */
+  respectUserChoice?: boolean
+  /**
+   * Never fall back from a paid model to a free one. Defaults to true: free
+   * models are a different quality tier, so switching down changes the answer
+   * the user is paying to get.
+   */
+  neverDowngradeToFree?: boolean
 }
 
 type Cooldown = { until: number; reason: string }
@@ -130,6 +141,12 @@ function parseRef(value: string): Ref | undefined {
 
 function keyOf(model: Ref) {
   return `${model.providerID}/${model.id}`
+}
+
+/** Same convention the chain uses: a free tier is marked in the model ID. */
+function isFreeModel(model: Ref | string) {
+  const key = typeof model === "string" ? model : keyOf(model)
+  return /(^|\/)[^/]*(-free|:free)$/i.test(key)
 }
 
 function messageOf(error: any) {
@@ -160,6 +177,10 @@ export default Plugin.define({
     const resume = options.resume === true
     const maxResumes = options.maxResumes ?? 3
     const retryDelayMs = options.retryDelayMs ?? 3000
+    // A user-chosen model stays the user's choice; a paid model does not silently
+    // become a free one. Both are opt-out, not opt-in.
+    const respectUserChoice = options.respectUserChoice !== false
+    const neverDowngradeToFree = options.neverDowngradeToFree !== false
     // A quota failure needs no backoff: the next model is tried at once, so the
     // user does not watch "working" for seconds per dead entry in the chain.
     const quotaRetryDelayMs = options.quotaRetryDelayMs ?? 250
@@ -352,7 +373,7 @@ export default Plugin.define({
     await refreshAvailable()
 
     // Always start at the top of the chain, so free models are preferred.
-    const pickNext = (state: State, failed?: Ref, relax = false) => {
+    const pickNext = (state: State, failed?: Ref, relax = false, { paidOnly = false } = {}) => {
       if (failed) state.tried.add(keyOf(failed))
       // A relaxed pick still prefers a provider that is not cooling down: an
       // exhausted account should be the last thing tried, not the first.
@@ -366,6 +387,9 @@ export default Plugin.define({
       for (const candidate of candidates) {
         const key = keyOf(candidate)
         if (state.tried.has(key)) continue
+        // A paid model never drops to a free tier: that is a different quality
+        // class, and the user chose to pay for the one they are on.
+        if (paidOnly && isFreeModel(candidate)) continue
         if (available.size && !available.has(key)) continue
         if (!relax && cooled(candidate)) continue
         if (!relax && unusable.has(candidate.providerID)) continue
@@ -378,17 +402,22 @@ export default Plugin.define({
     }
 
     const choose = (state: State, failed?: Ref) => {
-      const next = pickNext(state, failed)
+      // Staying on the paid tier is a rule, not a preference: if the current
+      // model is paid, only paid candidates are considered.
+      const paidOnly = neverDowngradeToFree && failed !== undefined && !isFreeModel(failed)
+      const next = pickNext(state, failed, false, { paidOnly })
       if (next) return next
       // Everything is cooling down or unconfigured: relax rather than stall.
       // Prefer providers that are not in a provider-wide cooldown, so an
       // exhausted account is not retried before the rest of the chain.
-      const relaxed = pickNext(state, undefined, true)
+      const relaxed = pickNext(state, undefined, true, { paidOnly })
       if (relaxed) {
         const cooling = providerCooldowns.size
           ? ` (provider cooldowns: ${[...providerCooldowns.keys()].join(", ")})`
           : ""
         log(`every candidate is cooling down or unconfigured, relaxing filters${cooling}`)
+      } else if (paidOnly) {
+        log("no paid fallback left; staying on the current paid model instead of dropping to free")
       }
       return relaxed
     }
@@ -458,6 +487,13 @@ export default Plugin.define({
       // account, so cool the provider too and jump straight to the next one.
       const wholeProvider = kind === "quota" || event.error?.status === 401
       cool(event.model, kind, wholeProvider)
+      // The user picked this model by hand. Honour the choice: report the
+      // failure instead of quietly moving them to another model.
+      const picked = userPicked.get(event.sessionID)
+      if (respectUserChoice && picked === keyOf(event.model)) {
+        log(`session ${event.sessionID}: staying on user-picked ${keyOf(event.model)} after a ${kind} error`)
+        return
+      }
       if (state.switching) {
         // A switch is already in flight; retry without starting another one.
         event.decision = { retry: true, delay: retryDelayMs }
@@ -521,7 +557,8 @@ export default Plugin.define({
             const providerBlocked = Boolean(expired(providerCooldowns.get(current.providerID)))
             const blocked = providerBlocked || cooled(current) || unusable.has(current.providerID)
             if (!blocked) continue
-            if (userPicked.get(sessionID) === keyOf(current)) continue
+            // An explicit user choice is never overridden, not even at start.
+            if (respectUserChoice && userPicked.get(sessionID) === keyOf(current)) continue
             const next = await switchTo(sessionID, state, current)
             if (next) {
               const why = providerBlocked
@@ -571,6 +608,12 @@ export default Plugin.define({
           if (!state.current) {
             const session = await ctx.session.get({ sessionID })
             if (session?.model) state.current = { providerID: session.model.providerID, id: session.model.id }
+          }
+          // Same rule as the retry hook: a hand-picked model is not replaced.
+          const picked = state.current ? userPicked.get(sessionID) : undefined
+          if (respectUserChoice && state.current && picked === keyOf(state.current)) {
+            log(`session ${sessionID}: staying on user-picked ${keyOf(state.current)}, not resuming elsewhere`)
+            continue
           }
           const next = await switchTo(sessionID, state, state.current)
           if (!next) continue

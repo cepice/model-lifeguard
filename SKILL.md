@@ -154,7 +154,10 @@ message into the chat; switching happens inside the retry hook. If explicitly
 enabled, duplicate failure events are ignored so the same prompt is not queued
 twice. A quota, credit, auth or gone-model error cools the whole provider, not
 only one model, so an exhausted account is not retried model by model while the
-UI shows "working".
+UI shows "working". A hand-picked model is never replaced
+(`respectUserChoice`) and a paid model never drops to a free one
+(`neverDowngradeToFree`); both default to true. Never override a user's model
+choice unless they ask.
 
 `public` compares a model with published SWE-bench Verified and LiveCodeBench
 scores without running those benchmarks. Matching is conservative; ambiguous

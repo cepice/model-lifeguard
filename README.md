@@ -480,6 +480,11 @@ cooling-down candidates.
 `resume` is **off by default**: the plugin does not add "Continue the task"
 messages to the chat. The retry hook switches model and retries the same step.
 
+A model you pick by hand is never replaced, and a paid model never drops to a
+free one: `respectUserChoice` and `neverDowngradeToFree` both default to true.
+A free tier is a different quality class, so a silent downgrade would change the
+answer you are paying for. Set either option to `false` to opt out.
+
 An exhausted account fails for every model it serves, so a quota, credit, auth
 or gone-model error cools the **whole provider**, not just that model. The next
 attempt waits `quotaRetryDelayMs` (default 250 ms) instead of the usual retry
@@ -716,7 +721,7 @@ are no write endpoints.
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v1.6.1
+- uses: cepice/model-lifeguard@v1.7.0
   with:
     command: doctor
     args: "--json"
