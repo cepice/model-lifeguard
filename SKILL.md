@@ -158,7 +158,9 @@ UI shows "working". A hand-picked model is never replaced
 (`respectUserChoice`) and a paid model never drops to a free one
 (`neverDowngradeToFree`); both default to true. A `free-models-per-day` error
 blocks the whole free tier for the cooldown window; `preferPaid: true` skips
-free models entirely. Never override a user's model
+free models entirely. `tier` is `free`, `balanced` (default), `cheap-paid` or
+`paid`. A context-overflow error switches to a model with a larger window
+(`growOnContextOverflow`, default true). Never override a user's model
 choice unless they ask.
 
 `public` compares a model with published SWE-bench Verified and LiveCodeBench

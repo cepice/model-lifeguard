@@ -119,6 +119,39 @@ Vypnout jde obojí v `opencode.json`:
 }
 ```
 
+## Volba tarifu
+
+Plugin umí čtyři režimy podle toho, co chceš utrácet:
+
+| `tier` | Chování |
+| --- | --- |
+| `free` | Jen free modely, nikdy neutrácí. Placený model v řetězu se přeskočí. |
+| `balanced` (výchozí) | Nejdřív free, po vyčerpání nebo chybě placené podle řetězu. |
+| `cheap-paid` | Jen placené, seřazené od nejlevnější ceny za výstupní tokeny. |
+| `paid` | Jen placené, v pořadí řetězu. |
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./integrations/opencode-fallback",
+      "options": {
+        "tier": "cheap-paid"
+      }
+    }
+  ]
+}
+```
+
+## Přetečení kontextu
+
+Když konverzace přeroste okno modelu (`context length`, `maximum context`,
+`prompt is too long`), plugin to pozná a přepne na model s **větším oknem**.
+Hledá kandidáta s alespoň dvojnásobným kontextem, než má současný model.
+Když v řetězu žádný takový není, jen to zaloguje a nechá chybu proběhnout.
+
+Vypnout jde přes `"growOnContextOverflow": false`.
+
 ## Free modely a denní limit
 
 Free modely na OpenRouteru mají sdílený denní limit (`free-models-per-day`).

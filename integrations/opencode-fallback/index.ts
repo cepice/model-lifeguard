@@ -127,6 +127,19 @@ type Options = {
    * and first turns.
    */
   preferPaid?: boolean
+  /**
+   * How models are chosen:
+   * - `free`: only free models, never spend money.
+   * - `balanced` (default): free first, then paid from the chain.
+   * - `cheap-paid`: paid only, cheapest output price first.
+   * - `paid`: paid only, in chain order.
+   */
+  tier?: "free" | "balanced" | "cheap-paid" | "paid"
+  /**
+   * Switch to a model with a larger context window when the current one
+   * overflows instead of failing the turn. Defaults to true.
+   */
+  growOnContextOverflow?: boolean
 }
 
 type Cooldown = { until: number; reason: string }
@@ -159,6 +172,16 @@ function isFreeModel(model: Ref | string) {
  * A free-tier daily cap is an account-wide fact, not a per-model one. OpenRouter
  * reports it as "free-models-per-day"; other providers word it differently.
  */
+/** The conversation no longer fits the model, or the output cap was reached. */
+function isContextOverflow(error: any) {
+  const message = [error?.type, error?.message, error?.response?.body]
+    .filter((part) => typeof part === "string")
+    .join(" ")
+  return /context (length|window)|maximum context|too many tokens|prompt is too long|input is too long|exceeds? the (context|token)|context_length_exceeded/i.test(
+    message,
+  )
+}
+
 function isFreeDailyLimit(error: any) {
   const message = [error?.type, error?.message, error?.response?.body]
     .filter((part) => typeof part === "string")
@@ -199,6 +222,10 @@ export default Plugin.define({
     const respectUserChoice = options.respectUserChoice !== false
     const neverDowngradeToFree = options.neverDowngradeToFree !== false
     const preferPaid = options.preferPaid === true
+    const requestedTier = options.tier ?? "balanced"
+    const tier = (["free", "balanced", "cheap-paid", "paid"] as const).find((name) => name === requestedTier) ?? "balanced"
+    if (tier !== requestedTier) log(`unknown tier "${requestedTier}", using balanced`)
+    const growOnContextOverflow = options.growOnContextOverflow !== false
     // Set when a provider reports that the free daily cap is spent. Every free
     // model shares that cap, so the whole free tier is skipped until it resets.
     let freeTierBlockedUntil = 0
@@ -385,36 +412,67 @@ export default Plugin.define({
 
     // Models that exist right now, so the retry hook can pick one synchronously.
     let available = new Set<string>()
+    // Price and context window per model, used for tier choice and for growing
+    // the context window when a conversation no longer fits.
+    const modelInfo = new Map<string, { output: number; free: boolean; context: number }>()
     const refreshAvailable = async () => {
       try {
-        available = new Set((await ctx.model.list()).map((entry: any) => `${entry.providerID}/${entry.id}`))
+        const entries = await ctx.model.list()
+        available = new Set(entries.map((entry: any) => `${entry.providerID}/${entry.id}`))
+        modelInfo.clear()
+        for (const entry of entries) {
+          const key = `${entry.providerID}/${entry.id}`
+          const tier = Array.isArray(entry.cost) ? entry.cost[0] : undefined
+          modelInfo.set(key, {
+            output: Number(tier?.output ?? 0),
+            free: Boolean(tier) && Number(tier.input) === 0 && Number(tier.output) === 0,
+            context: Number(entry.limit?.context ?? 0),
+          })
+        }
       } catch (error) {
         log(`could not list models: ${String(error)}`)
       }
     }
     await refreshAvailable()
 
-    // Always start at the top of the chain, so free models are preferred.
-    const pickNext = (state: State, failed?: Ref, relax = false, { paidOnly = false, skipFree = false } = {}) => {
+    /** Price of a model in output tokens per million, for cheap-paid ordering. */
+    const outputPrice = (key: string) => {
+      const info = modelInfo.get(key)
+      if (info) return info.free ? 0 : info.output
+      return isFreeModel(key) ? 0 : Number.POSITIVE_INFINITY
+    }
+
+    /** Context window in tokens; 0 means unknown. */
+    const contextWindow = (key: string) => modelInfo.get(key)?.context ?? 0
+
+    const pickNext = (state: State, failed?: Ref, relax = false, { paidOnly = false, skipFree = false, minContext = 0 } = {}) => {
       if (failed) state.tried.add(keyOf(failed))
       // A relaxed pick still prefers a provider that is not cooling down: an
       // exhausted account should be the last thing tried, not the first.
-      const candidates = relax
+      let candidates = relax
         ? [...chain].sort((a, b) => {
             const aCooling = expired(providerCooldowns.get(a.providerID)) ? 1 : 0
             const bCooling = expired(providerCooldowns.get(b.providerID)) ? 1 : 0
             return aCooling - bCooling
           })
         : chain
+      // Cheap-paid means exactly that: cheapest output price first.
+      if (tier === "cheap-paid") {
+        candidates = [...candidates].sort((a, b) => outputPrice(keyOf(a)) - outputPrice(keyOf(b)))
+      }
       for (const candidate of candidates) {
         const key = keyOf(candidate)
         if (state.tried.has(key)) continue
+        const free = isFreeModel(candidate)
         // A paid model never drops to a free tier: that is a different quality
         // class, and the user chose to pay for the one they are on.
-        if (paidOnly && isFreeModel(candidate)) continue
+        if (paidOnly && free) continue
         // A free daily limit is shared across the whole account. When it is
         // spent, every free model fails the same way, so they are skipped.
-        if (skipFree && isFreeModel(candidate)) continue
+        if (skipFree && free) continue
+        // The conversation has outgrown the current model, so a smaller window
+        // cannot answer it either.
+        if (minContext > 0 && contextWindow(key) > 0 && contextWindow(key) < minContext) continue
         if (available.size && !available.has(key)) continue
         if (!relax && cooled(candidate)) continue
         if (!relax && unusable.has(candidate.providerID)) continue
@@ -426,19 +484,21 @@ export default Plugin.define({
       return undefined
     }
 
-    const choose = (state: State, failed?: Ref) => {
+    const choose = (state: State, failed?: Ref, options = {}) => {
+      const { minContext = 0 } = options
       // Staying on the paid tier is a rule, not a preference: if the current
       // model is paid, only paid candidates are considered.
-      const paidOnly = neverDowngradeToFree && failed !== undefined && !isFreeModel(failed)
-      // A spent free daily cap or an explicit paid preference skips free models
-      // entirely, including at the start of a session.
-      const skipFree = preferPaid || freeTierBlocked()
-      const next = pickNext(state, failed, false, { paidOnly, skipFree })
+      const paidOnly =
+        tier !== "free" && neverDowngradeToFree && failed !== undefined && !isFreeModel(failed)
+      // A spent free daily cap, an explicit paid preference, or a paid-only
+      // tier skips free models entirely, including at the start of a session.
+      const skipFree = tier !== "free" && (preferPaid || tier !== "balanced" || freeTierBlocked())
+      const next = pickNext(state, failed, false, { paidOnly, skipFree, minContext })
       if (next) return next
       // Everything is cooling down or unconfigured: relax rather than stall.
       // Prefer providers that are not in a provider-wide cooldown, so an
       // exhausted account is not retried before the rest of the chain.
-      const relaxed = pickNext(state, undefined, true, { paidOnly, skipFree })
+      const relaxed = pickNext(state, undefined, true, { paidOnly, skipFree, minContext })
       if (relaxed) {
         const cooling = providerCooldowns.size
           ? ` (provider cooldowns: ${[...providerCooldowns.keys()].join(", ")})`
@@ -448,6 +508,8 @@ export default Plugin.define({
         log("no paid fallback left; staying on the current paid model instead of dropping to free")
       } else if (skipFree) {
         log("free tier is unavailable or not wanted, and no paid fallback is configured")
+      } else if (minContext > 0) {
+        log(`no candidate has a context window of at least ${minContext} tokens`)
       }
       return relaxed
     }
@@ -457,8 +519,8 @@ export default Plugin.define({
     const mine = new Map<string, { key: string; at: number }>()
     const noteOwnSwitch = (sessionID: string, model: Ref) => mine.set(sessionID, { key: keyOf(model), at: Date.now() })
 
-    const beginSwitch = (sessionID: string, state: State, failed?: Ref) => {
-      const next = choose(state, failed)
+    const beginSwitch = (sessionID: string, state: State, failed?: Ref, options = {}) => {
+      const next = choose(state, failed, options)
       if (!next) {
         log(`no fallback left for ${sessionID}`)
         return undefined
@@ -474,8 +536,8 @@ export default Plugin.define({
       return next
     }
 
-    const switchTo = async (sessionID: string, state: State, failed?: Ref) => {
-      const next = choose(state, failed)
+    const switchTo = async (sessionID: string, state: State, failed?: Ref, options = {}) => {
+      const next = choose(state, failed, options)
       if (!next) {
         log(`no fallback left for ${sessionID}`)
         return undefined
@@ -504,6 +566,24 @@ export default Plugin.define({
 
     // Fast path: cool the dead model, switch, and retry the same step.
     await ctx.session.hook("retry", (event) => {
+      // A conversation that no longer fits the model is not a provider failure:
+      // the same prompt would fail again. Grow the context window instead.
+      if (growOnContextOverflow && isContextOverflow(event.error)) {
+        if (isLocked()) return
+        const state = stateFor(event.sessionID)
+        if (state.switching) return
+        const needed = contextWindow(keyOf(event.model)) * 2
+        const next = beginSwitch(event.sessionID, state, event.model, { minContext: needed })
+        if (next) {
+          log(
+            `session ${event.sessionID}: context overflow on ${keyOf(event.model)}, switching to ${keyOf(next)} (larger window)`,
+          )
+          event.decision = { retry: true, delay: quotaRetryDelayMs }
+        } else {
+          log(`session ${event.sessionID}: context overflow and no model with a larger window in the chain`)
+        }
+        return
+      }
       const kind = classify(event.error)
       if (!kind) return
       if (event.attempt > chain.length + 2) return
@@ -589,16 +669,23 @@ export default Plugin.define({
             const current = session?.model ? { providerID: session.model.providerID, id: session.model.id } : undefined
             if (!current) continue
             const providerBlocked = Boolean(expired(providerCooldowns.get(current.providerID)))
-            const freeBlocked = isFreeModel(current) && (preferPaid || freeTierBlocked())
-            const blocked = freeBlocked || providerBlocked || cooled(current) || unusable.has(current.providerID)
+            const free = isFreeModel(current)
+            const freeBlocked = free && (preferPaid || tier !== "balanced" || freeTierBlocked())
+            const tierMismatch = !free && tier === "free"
+            const blocked =
+              freeBlocked || tierMismatch || providerBlocked || cooled(current) || unusable.has(current.providerID)
             if (!blocked) continue
             // An explicit user choice is never overridden, not even at start.
             if (respectUserChoice && userPicked.get(sessionID) === keyOf(current)) continue
             const next = await switchTo(sessionID, state, current)
             if (next) {
-              const why = providerBlocked
-                ? `provider ${current.providerID} is cooling down`
-                : "model is cooling down or has no credentials"
+              const why = tierMismatch
+                ? "tier is free-only"
+                : freeBlocked
+                  ? "free tier is unavailable or not wanted"
+                  : providerBlocked
+                    ? `provider ${current.providerID} is cooling down`
+                    : "model is cooling down or has no credentials"
               log(`session ${sessionID}: skipped ${keyOf(current)} at start (${why})`)
             }
           } catch (error) {

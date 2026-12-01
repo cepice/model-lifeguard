@@ -480,6 +480,11 @@ cooling-down candidates.
 `resume` is **off by default**: the plugin does not add "Continue the task"
 messages to the chat. The retry hook switches model and retries the same step.
 
+`tier` picks what may be spent: `free` (never pay), `balanced` (free first,
+default), `cheap-paid` (paid only, cheapest output price first) or `paid`
+(paid only, chain order). A context-overflow error switches to a model with a
+larger window instead of failing the turn.
+
 A free daily cap (`free-models-per-day`) is shared by every free model, so one
 hit blocks the whole free tier for the cooldown window instead of failing model
 by model. Set `preferPaid: true` to skip free models entirely.
@@ -725,7 +730,7 @@ are no write endpoints.
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v1.8.0
+- uses: cepice/model-lifeguard@v1.9.0
   with:
     command: doctor
     args: "--json"
