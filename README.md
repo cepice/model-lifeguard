@@ -57,6 +57,18 @@ uses the composed default model and has no per-run `--model` flag, so a probe
 would test the wrong model. T3 Code drives other harnesses, so configure the
 harness it runs rather than T3 itself.
 
+### Why Aider is not supported
+
+Aider's one-shot mode (`aider --message`, `-m`) edits files and can commit
+automatically. A probe must be a harmless liveness check, so running Aider
+would risk changing the working tree or creating a commit. Its model selection
+also depends on configuration rather than a clean per-run flag, so the probe
+could test a different model than the one being measured.
+
+Adding Aider would need a dedicated adapter with `--no-auto-commits`,
+auto-confirm disabled, and an empty working directory. Until then it is
+deliberately left out.
+
 Adding a harness means adding one factory to `src/adapters/index.mjs`.
 
 ## Install
@@ -704,7 +716,7 @@ are no write endpoints.
 The repository includes a composite action at `action.yml`:
 
 ```yaml
-- uses: cepice/model-lifeguard@v1.6.0
+- uses: cepice/model-lifeguard@v1.6.1
   with:
     command: doctor
     args: "--json"

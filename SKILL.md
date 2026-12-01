@@ -223,6 +223,15 @@ Free tiers change weekly, prices monthly:
 0 5 1 * *   lifeguard discover >> ~/.model-lifeguard/discover.log 2>&1
 ```
 
+## Harnesses that are deliberately not adapted
+
+- **Aider**: its `--message` mode edits files and can auto-commit, so it is not a
+  safe liveness probe. It would need `--no-auto-commits`, auto-confirm off, and
+  an empty working directory.
+- **[DSH]**: detected, but its headless profile has no per-run `--model`, so a
+  probe would test the composed default instead of the requested model.
+- **T3 Code**: a control surface over other harnesses, not a harness itself.
+
 ## Limits to state plainly
 
 - It measures **liveness, basic capability, real-task outcomes and published
