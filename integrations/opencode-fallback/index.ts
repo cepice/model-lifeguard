@@ -121,6 +121,12 @@ type Options = {
    * the user is paying to get.
    */
   neverDowngradeToFree?: boolean
+  /**
+   * Ignore free models completely, even at the start of a session. Defaults to
+   * false. Use it when a free daily limit would otherwise be spent on probes
+   * and first turns.
+   */
+  preferPaid?: boolean
 }
 
 type Cooldown = { until: number; reason: string }
@@ -147,6 +153,17 @@ function keyOf(model: Ref) {
 function isFreeModel(model: Ref | string) {
   const key = typeof model === "string" ? model : keyOf(model)
   return /(^|\/)[^/]*(-free|:free)$/i.test(key)
+}
+
+/**
+ * A free-tier daily cap is an account-wide fact, not a per-model one. OpenRouter
+ * reports it as "free-models-per-day"; other providers word it differently.
+ */
+function isFreeDailyLimit(error: any) {
+  const message = [error?.type, error?.message, error?.response?.body]
+    .filter((part) => typeof part === "string")
+    .join(" ")
+  return /free[-_ ]?models?[-_ ]?per[-_ ]?day|daily limit|free (usage|requests?) limit|free tier (limit|exceeded)/i.test(message)
 }
 
 function messageOf(error: any) {
@@ -181,6 +198,11 @@ export default Plugin.define({
     // become a free one. Both are opt-out, not opt-in.
     const respectUserChoice = options.respectUserChoice !== false
     const neverDowngradeToFree = options.neverDowngradeToFree !== false
+    const preferPaid = options.preferPaid === true
+    // Set when a provider reports that the free daily cap is spent. Every free
+    // model shares that cap, so the whole free tier is skipped until it resets.
+    let freeTierBlockedUntil = 0
+    const freeTierBlocked = () => freeTierBlockedUntil > Date.now()
     // A quota failure needs no backoff: the next model is tried at once, so the
     // user does not watch "working" for seconds per dead entry in the chain.
     const quotaRetryDelayMs = options.quotaRetryDelayMs ?? 250
@@ -373,7 +395,7 @@ export default Plugin.define({
     await refreshAvailable()
 
     // Always start at the top of the chain, so free models are preferred.
-    const pickNext = (state: State, failed?: Ref, relax = false, { paidOnly = false } = {}) => {
+    const pickNext = (state: State, failed?: Ref, relax = false, { paidOnly = false, skipFree = false } = {}) => {
       if (failed) state.tried.add(keyOf(failed))
       // A relaxed pick still prefers a provider that is not cooling down: an
       // exhausted account should be the last thing tried, not the first.
@@ -390,6 +412,9 @@ export default Plugin.define({
         // A paid model never drops to a free tier: that is a different quality
         // class, and the user chose to pay for the one they are on.
         if (paidOnly && isFreeModel(candidate)) continue
+        // A free daily limit is shared across the whole account. When it is
+        // spent, every free model fails the same way, so they are skipped.
+        if (skipFree && isFreeModel(candidate)) continue
         if (available.size && !available.has(key)) continue
         if (!relax && cooled(candidate)) continue
         if (!relax && unusable.has(candidate.providerID)) continue
@@ -405,12 +430,15 @@ export default Plugin.define({
       // Staying on the paid tier is a rule, not a preference: if the current
       // model is paid, only paid candidates are considered.
       const paidOnly = neverDowngradeToFree && failed !== undefined && !isFreeModel(failed)
-      const next = pickNext(state, failed, false, { paidOnly })
+      // A spent free daily cap or an explicit paid preference skips free models
+      // entirely, including at the start of a session.
+      const skipFree = preferPaid || freeTierBlocked()
+      const next = pickNext(state, failed, false, { paidOnly, skipFree })
       if (next) return next
       // Everything is cooling down or unconfigured: relax rather than stall.
       // Prefer providers that are not in a provider-wide cooldown, so an
       // exhausted account is not retried before the rest of the chain.
-      const relaxed = pickNext(state, undefined, true, { paidOnly })
+      const relaxed = pickNext(state, undefined, true, { paidOnly, skipFree })
       if (relaxed) {
         const cooling = providerCooldowns.size
           ? ` (provider cooldowns: ${[...providerCooldowns.keys()].join(", ")})`
@@ -418,6 +446,8 @@ export default Plugin.define({
         log(`every candidate is cooling down or unconfigured, relaxing filters${cooling}`)
       } else if (paidOnly) {
         log("no paid fallback left; staying on the current paid model instead of dropping to free")
+      } else if (skipFree) {
+        log("free tier is unavailable or not wanted, and no paid fallback is configured")
       }
       return relaxed
     }
@@ -483,9 +513,13 @@ export default Plugin.define({
       // A 401 from a provider means its credentials are missing or rejected.
       // That is not going to fix itself, so treat it as a long outage.
       if (event.error?.status === 401) unusable.add(event.model.providerID)
+      // A free daily cap is shared by every free model, so the whole free tier
+      // is blocked, not just this provider.
+      const freeLimit = isFreeDailyLimit(event.error) && isFreeModel(event.model)
+      if (freeLimit) freeTierBlockedUntil = Date.now() + quotaCooldownMs
       // Quota, credit, a dead key or a vanished model applies to the whole
       // account, so cool the provider too and jump straight to the next one.
-      const wholeProvider = kind === "quota" || event.error?.status === 401
+      const wholeProvider = freeLimit || kind === "quota" || event.error?.status === 401
       cool(event.model, kind, wholeProvider)
       // The user picked this model by hand. Honour the choice: report the
       // failure instead of quietly moving them to another model.
@@ -555,7 +589,8 @@ export default Plugin.define({
             const current = session?.model ? { providerID: session.model.providerID, id: session.model.id } : undefined
             if (!current) continue
             const providerBlocked = Boolean(expired(providerCooldowns.get(current.providerID)))
-            const blocked = providerBlocked || cooled(current) || unusable.has(current.providerID)
+            const freeBlocked = isFreeModel(current) && (preferPaid || freeTierBlocked())
+            const blocked = freeBlocked || providerBlocked || cooled(current) || unusable.has(current.providerID)
             if (!blocked) continue
             // An explicit user choice is never overridden, not even at start.
             if (respectUserChoice && userPicked.get(sessionID) === keyOf(current)) continue
@@ -596,7 +631,9 @@ export default Plugin.define({
         }
         seenResumes.add(failureID)
         if (state.current) {
-          const wholeProvider = kind === "quota" || event.data?.error?.status === 401
+          const freeLimit = isFreeDailyLimit(event.data?.error) && isFreeModel(state.current)
+          if (freeLimit) freeTierBlockedUntil = Date.now() + quotaCooldownMs
+          const wholeProvider = freeLimit || kind === "quota" || event.data?.error?.status === 401
           cool(state.current, kind, wholeProvider)
         }
         if (state.resumes >= maxResumes) {

@@ -119,6 +119,35 @@ Vypnout jde obojí v `opencode.json`:
 }
 ```
 
+## Free modely a denní limit
+
+Free modely na OpenRouteru mají sdílený denní limit (`free-models-per-day`).
+Bez kreditů je to jen 50 requestů denně a **platí pro celý účet**, ne pro jeden
+model. Když se vyčerpá, všechny free modely selhávají stejně.
+
+Plugin to pozná a:
+
+- zablokuje **celý free tier** na dobu `quotaCooldownMs` (výchozí 30 minut),
+- přeskočí free modely při výběru dalšího modelu,
+- při startu session nepřeskočí na free model, když je free tier vyčerpaný.
+
+Chceš-li free modely vynechat úplně, zapni `preferPaid`:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./integrations/opencode-fallback",
+      "options": {
+        "preferPaid": true,
+        "respectUserChoice": true,
+        "neverDowngradeToFree": true
+      }
+    }
+  ]
+}
+```
+
 ## Známé chování
 
 - Plugin reaguje na **chyby** providera. Model, který odpovídá, ale špatně,
