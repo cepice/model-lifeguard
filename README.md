@@ -848,6 +848,49 @@ Free tiers change weekly; prices change monthly. Two crons is enough:
 
 On Windows, a scheduled task or OpenCode's own automations work the same way.
 
+### Windows: scheduled task without a flashing console
+
+A scheduled task that runs in your session opens a console window every time it
+fires. Run it every 30 minutes and a terminal keeps popping up over your work.
+
+Use the bundled installer. It registers the task so it starts hidden:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/windows/install-probe-task.ps1
+```
+
+Options:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-TaskName` | `Model-lifeguard probe` | name of the scheduled task |
+| `-IntervalMinutes` | `30` | how often the probe runs |
+| `-Harness` | `opencode` | harness adapter to probe |
+| `-Concurrency` | `3` | models tested at once, keep it low |
+| `-SkillRoot` | repository root | where `bin/lifeguard.mjs` lives |
+| `-LogPath` | `~/.model-lifeguard/probe.log` | where output goes |
+| `-RunNow` | off | start the task once to verify it |
+| `-Remove` | off | unregister the task and delete the wrappers |
+
+It writes two files under `~/.model-lifeguard` (or `LIFEGUARD_HOME`):
+
+- `probe.cmd` - the probe command, with the log redirect
+- `probe-hidden.vbs` - starts it with window style `0`, so nothing appears
+
+The task itself is registered with `<Hidden>true</Hidden>`, so it also stays out
+of the Task Scheduler UI, and it runs on battery so a laptop does not silently
+skip it.
+
+To undo everything:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/windows/install-probe-task.ps1 -Remove
+```
+
+If you write your own task instead, do not point it straight at `node` or
+`cmd.exe`. Those show a window. Point it at `wscript.exe` with a small VBS
+wrapper that passes window style `0`.
+
 ## Environment
 
 | Variable | Default | Meaning |

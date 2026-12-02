@@ -17,6 +17,7 @@
     "src",
     "server",
     "integrations",
+    "scripts/windows",
     "SKILL.md",
     "README.md",
     "ROADMAP.md"
