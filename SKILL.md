@@ -234,6 +234,7 @@ On Windows, use `scripts/windows/install-probe-task.ps1`. It registers a
 scheduled task that runs the probe every 30 minutes with a hidden window, so
 no console flashes up on the desktop. Never point a scheduled task straight at
 `node` or `cmd.exe`, those open a visible console window on every run.
+
 ## Harnesses that are deliberately not adapted
 
 - **Aider**: its `--message` mode edits files and can auto-commit, so it is not a
