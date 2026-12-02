@@ -23,7 +23,7 @@
     "ROADMAP.md"
   ],
   "scripts": {
-    "test": "node --test test/lifeguard.test.mjs",
+    "test": "node --test test/lifeguard.test.mjs test/opencode-recovery.test.mjs",
     "prepack": "node scripts/prepare-bin.mjs",
     "probe": "node bin/lifeguard.mjs probe",
     "discover": "node bin/lifeguard.mjs discover",
@@ -42,7 +42,8 @@
     "serve": "node server/index.mjs",
     "serve-private": "node server/private-sync-index.mjs",
     "dashboard": "node bin/lifeguard.mjs dashboard",
-    "mcp": "node bin/lifeguard.mjs mcp"
+    "mcp": "node bin/lifeguard.mjs mcp",
+    "repair-opencode": "node bin/repair-opencode.mjs"
   },
   "keywords": [
     "llm",

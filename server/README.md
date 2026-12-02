@@ -1,6 +1,6 @@
 # model-lifeguard aggregator
 
-A small dependency-free HTTP service for the opt-in community health feed.
+A small dependency-free HTTP service for the opt-in community health feed. This is **not** an LLM inference proxy: it does not serve `/compat/*/v1` or `/chat/completions`. OpenCode providers should use their actual inference endpoints.
 
 ## Run
 

@@ -25,7 +25,7 @@ import { qualityReport } from "../src/quality.mjs"
 import { defaultPolicy, evaluatePolicy, loadPolicy, policyPath, policySummary, savePolicy } from "../src/policy.mjs"
 import { addAlias, aliasConfigPath, aliasReport, loadAliases, removeAlias, resolveAlias, saveAliases } from "../src/aliases.mjs"
 import { defaultSyncConfig, loadSyncConfig, pullHealth, pushHealth, saveSyncConfig, syncConfigPath } from "../src/sync.mjs"
-import { chainFromOpencodeConfig } from "../src/opencode-config.mjs"
+import { chainFromOpencodeConfig, diagnoseOpencodeConfig, readOpencodeConfig } from "../src/opencode-config.mjs"
 import { startDashboard } from "../server/dashboard.mjs"
 import { safeID } from "../src/keys.mjs"
 
@@ -409,6 +409,20 @@ async function commandDoctor(args) {
     catalogAvailable,
   })
 
+  if (adapter?.id === "opencode" || args.harness === "opencode" || !adapter) {
+    try {
+      for (const issue of diagnoseOpencodeConfig(readOpencodeConfig())) {
+        report.issues.push(issue)
+        report.counts[issue.severity]++
+      }
+      report.ok = report.counts.error === 0
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        report.issues.push({ severity: "warn", code: "opencode-config-unreadable", model: null, message: "Could not read OpenCode JSON configuration.", fix: "Inspect the correct config file." })
+        report.counts.warn++
+      }
+    }
+  }
   if (args.json) {
     console.log(JSON.stringify(report, null, 2))
   } else {
