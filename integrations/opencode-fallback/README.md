@@ -126,7 +126,7 @@ Plugin umí čtyři režimy podle toho, co chceš utrácet:
 | `tier` | Chování |
 | --- | --- |
 | `free` | Jen free modely, nikdy neutrácí. Placený model v řetězu se přeskočí. |
-| `balanced` (výchozí) | Nejdřív free, po vyčerpání nebo chybě placené podle řetězu. |
+| `balanced` (výchozí) | Free; přechod z free na placené jen s explicitním allowPaidFallbackFromFree. |
 | `cheap-paid` | Jen placené, seřazené od nejlevnější ceny za výstupní tokeny. |
 | `paid` | Jen placené, v pořadí řetězu. |
 
@@ -188,3 +188,9 @@ Chceš-li free modely vynechat úplně, zapni `preferPaid`:
 - Free modely bývají nespolehlivé. Každý mrtvý free model stojí jedno
   neúspěšné kolo, než se přejde dál. Když vadí zdržení víc než cena, dej
   na začátek `refuseless/deepseek-v4.1-flash-fast` (0.01/0.08).
+
+## Recovery and spending safety
+
+The health-feed aggregator on port 8787 is not an inference proxy. Never point custom provider base URLs at its /compat routes. Run `node bin/repair-opencode.mjs` to preview a repair, then close OpenCode and use `node bin/repair-opencode.mjs --apply` to replace only the known invalid Token Harbor and Refuseless routes with their direct APIs. Use `--config PATH` for a non-default configuration. The backup may contain credentials; keep it private. JSONC is not automatically rewritten. A separate intentionally installed proxy is not covered; inspect before applying.
+
+Free-only mode never selects paid fallback models. In balanced mode a free model may fall back to another free model, but cannot move to paid without explicitly setting `"allowPaidFallbackFromFree": true`. A free-provider quota does not block unrelated providers. Manually picked models are respected by default, including when resume is disabled. A single-provider chain cannot survive a provider-wide outage: add alternatives yourself, respecting your budget. A proxy repair cannot fix an upstream HTTP 403 or provider-side billing behavior.

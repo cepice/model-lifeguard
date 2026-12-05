@@ -2,6 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { isTransportError, allowedFallbackTier } from "../../src/fallback-guard.mjs"
 
 // Automatic model fallback for OpenCode.
 //
@@ -98,6 +99,8 @@ type Ref = { providerID: string; id: string; variant?: string }
 type Options = {
   chain?: string[]
   resume?: boolean
+  /** Explicit opt-in to spending on a fallback from a free model. */
+  allowPaidFallbackFromFree?: boolean
   maxResumes?: number
   retryDelayMs?: number
   /** Delay before retrying on the next model after a quota failure. Defaults to 250ms. */
@@ -203,7 +206,7 @@ function classify(error: any): Kind | undefined {
   if (QUOTA_MESSAGE.some((p) => p.test(message))) return "quota"
   if (status === 429) return "rate"
   if (status !== undefined && status >= 500) return "rate"
-  if (RATE_MESSAGE.some((p) => p.test(message))) return "rate"
+  if (RATE_MESSAGE.some((p) => p.test(message)) || isTransportError(error)) return "rate"
   return undefined
 }
 
@@ -228,8 +231,8 @@ export default Plugin.define({
     const growOnContextOverflow = options.growOnContextOverflow !== false
     // Set when a provider reports that the free daily cap is spent. Every free
     // model shares that cap, so the whole free tier is skipped until it resets.
-    let freeTierBlockedUntil = 0
-    const freeTierBlocked = () => freeTierBlockedUntil > Date.now()
+    const freeBlockedUntil = new Map<string, number>()
+    const freeTierBlocked = (providerID: string) => (freeBlockedUntil.get(providerID) ?? 0) > Date.now()
     // A quota failure needs no backoff: the next model is tried at once, so the
     // user does not watch "working" for seconds per dead entry in the chain.
     const quotaRetryDelayMs = options.quotaRetryDelayMs ?? 250
@@ -269,11 +272,13 @@ export default Plugin.define({
           .filter((entry): entry is { file: string; raw: any } => entry !== undefined)
           .sort((a, b) => Date.parse(b.raw?.checkedAt ?? "") - Date.parse(a.raw?.checkedAt ?? ""))
         const newest = readable[0]
-        if (!newest) return
+        if (!newest) { dead.clear(); healthCheckedAt = undefined; return }
         const raw = newest.raw as { checkedAt?: string; models?: Record<string, { ok?: boolean }> }
         if (raw.checkedAt) {
           const age = Date.now() - new Date(raw.checkedAt).getTime()
           if (Number.isFinite(age) && age > healthMaxAgeMs) {
+            dead.clear()
+            healthCheckedAt = undefined
             log(`health data is stale (${Math.round(age / 86_400_000)}d), ignoring it`)
             return
           }
@@ -445,7 +450,7 @@ export default Plugin.define({
     /** Context window in tokens; 0 means unknown. */
     const contextWindow = (key: string) => modelInfo.get(key)?.context ?? 0
 
-    const pickNext = (state: State, failed?: Ref, relax = false, { paidOnly = false, skipFree = false, minContext = 0 } = {}) => {
+    const pickNext = (state: State, failed?: Ref, relax = false, { paidOnly = false, skipFree = false, minContext = 0, freeOrigin = false } = {}) => {
       if (failed) state.tried.add(keyOf(failed))
       // A relaxed pick still prefers a provider that is not cooling down: an
       // exhausted account should be the last thing tried, not the first.
@@ -466,16 +471,16 @@ export default Plugin.define({
         const free = isFreeModel(candidate)
         // A paid model never drops to a free tier: that is a different quality
         // class, and the user chose to pay for the one they are on.
-        if (paidOnly && free) continue
+        if (!allowedFallbackTier({ tier, free, paidOnly, skipFree, freeOrigin, allowPaidFallbackFromFree: options.allowPaidFallbackFromFree === true })) continue
         // A free daily limit is shared across the whole account. When it is
         // spent, every free model fails the same way, so they are skipped.
-        if (skipFree && free) continue
+        if (free && freeTierBlocked(candidate.providerID)) continue
         // The conversation has outgrown the current model, so a smaller window
         // cannot answer it either.
         if (minContext > 0 && contextWindow(key) > 0 && contextWindow(key) < minContext) continue
         if (available.size && !available.has(key)) continue
         if (!relax && cooled(candidate)) continue
-        if (!relax && unusable.has(candidate.providerID)) continue
+        if (unusable.has(candidate.providerID)) continue
         // The last weekly probe said this model does not answer. A relaxed pick
         // may still take it, so the chain is never left completely empty.
         if (!relax && dead.has(key)) continue
@@ -492,13 +497,14 @@ export default Plugin.define({
         tier !== "free" && neverDowngradeToFree && failed !== undefined && !isFreeModel(failed)
       // A spent free daily cap, an explicit paid preference, or a paid-only
       // tier skips free models entirely, including at the start of a session.
-      const skipFree = tier !== "free" && (preferPaid || tier !== "balanced" || freeTierBlocked())
-      const next = pickNext(state, failed, false, { paidOnly, skipFree, minContext })
+      const skipFree = tier !== "free" && (preferPaid || tier !== "balanced")
+      const freeOrigin = failed !== undefined && isFreeModel(failed)
+      const next = pickNext(state, failed, false, { paidOnly, skipFree, minContext, freeOrigin })
       if (next) return next
       // Everything is cooling down or unconfigured: relax rather than stall.
       // Prefer providers that are not in a provider-wide cooldown, so an
       // exhausted account is not retried before the rest of the chain.
-      const relaxed = pickNext(state, undefined, true, { paidOnly, skipFree, minContext })
+      const relaxed = pickNext(state, undefined, true, { paidOnly, skipFree, minContext, freeOrigin })
       if (relaxed) {
         const cooling = providerCooldowns.size
           ? ` (provider cooldowns: ${[...providerCooldowns.keys()].join(", ")})`
@@ -531,7 +537,7 @@ export default Plugin.define({
       noteOwnSwitch(sessionID, next)
       void ctx.session
         .switchModel({ sessionID, model: { providerID: next.providerID, id: next.id } as any })
-        .catch((error) => log(`switch failed: ${String(error)}`))
+        .catch((error) => { state.switching = false; state.current = failed; mine.delete(sessionID); log(`switch failed: ${String(error)}`) })
       log(`session ${sessionID}: ${failed ? keyOf(failed) : "current"} -> ${keyOf(next)}`)
       return next
     }
@@ -568,10 +574,12 @@ export default Plugin.define({
     await ctx.session.hook("retry", (event) => {
       // A conversation that no longer fits the model is not a provider failure:
       // the same prompt would fail again. Grow the context window instead.
+      refreshHealth()
       if (growOnContextOverflow && isContextOverflow(event.error)) {
         if (isLocked()) return
         const state = stateFor(event.sessionID)
         if (state.switching) return
+        if (respectUserChoice && userPicked.get(event.sessionID) === keyOf(event.model)) return
         const needed = contextWindow(keyOf(event.model)) * 2
         const next = beginSwitch(event.sessionID, state, event.model, { minContext: needed })
         if (next) {
@@ -596,10 +604,10 @@ export default Plugin.define({
       // A free daily cap is shared by every free model, so the whole free tier
       // is blocked, not just this provider.
       const freeLimit = isFreeDailyLimit(event.error) && isFreeModel(event.model)
-      if (freeLimit) freeTierBlockedUntil = Date.now() + quotaCooldownMs
+      if (freeLimit) freeBlockedUntil.set(event.model.providerID, Date.now() + quotaCooldownMs)
       // Quota, credit, a dead key or a vanished model applies to the whole
       // account, so cool the provider too and jump straight to the next one.
-      const wholeProvider = freeLimit || kind === "quota" || event.error?.status === 401
+      const wholeProvider = !freeLimit && (event.error?.status === 401 || event.error?.status === 402 || event.error?.status === 403 || (kind === "quota" && event.error?.status !== 404 && !/no such model|model[^.]{0,20}not found/i.test(messageOf(event.error))))
       cool(event.model, kind, wholeProvider)
       // The user picked this model by hand. Honour the choice: report the
       // failure instead of quietly moving them to another model.
@@ -622,7 +630,6 @@ export default Plugin.define({
     // Resume prompts are visible in the chat, so never queue the same one twice.
     const seenResumes = new Set<string>()
 
-    if (!resume) return () => controller.abort()
 
     // Safety net: OpenCode gave up, so switch and continue the work.
     void (async () => {
@@ -670,7 +677,7 @@ export default Plugin.define({
             if (!current) continue
             const providerBlocked = Boolean(expired(providerCooldowns.get(current.providerID)))
             const free = isFreeModel(current)
-            const freeBlocked = free && (preferPaid || tier !== "balanced" || freeTierBlocked())
+            const freeBlocked = free && (freeTierBlocked(current.providerID) || (tier !== "free" && (preferPaid || tier !== "balanced")))
             const tierMismatch = !free && tier === "free"
             const blocked =
               freeBlocked || tierMismatch || providerBlocked || cooled(current) || unusable.has(current.providerID)
@@ -701,6 +708,7 @@ export default Plugin.define({
           continue
         }
 
+        if (!resume) continue
         const kind = classify(event.data.error)
         if (!kind) continue
         const error = event.data?.error
@@ -719,8 +727,8 @@ export default Plugin.define({
         seenResumes.add(failureID)
         if (state.current) {
           const freeLimit = isFreeDailyLimit(event.data?.error) && isFreeModel(state.current)
-          if (freeLimit) freeTierBlockedUntil = Date.now() + quotaCooldownMs
-          const wholeProvider = freeLimit || kind === "quota" || event.data?.error?.status === 401
+          if (freeLimit) freeBlockedUntil.set(state.current.providerID, Date.now() + quotaCooldownMs)
+          const wholeProvider = !freeLimit && (event.data?.error?.status === 401 || event.data?.error?.status === 402 || event.data?.error?.status === 403 || (kind === "quota" && event.data?.error?.status !== 404 && !/no such model|model[^.]{0,20}not found/i.test(messageOf(event.data?.error))))
           cool(state.current, kind, wholeProvider)
         }
         if (state.resumes >= maxResumes) {
