@@ -19,6 +19,10 @@ import { isTransportError, allowedFallbackTier } from "../../src/fallback-guard.
 const TAG = "[model-fallback]"
 const COOLDOWN_KEY = "cooldowns"
 const PROVIDER_COOLDOWN_KEY = "providerCooldowns"
+// A model the user picked by hand must stay picked across restarts and config
+// reloads, so the pick is stored next to the cooldowns instead of living only
+// in this process's memory.
+const USER_PICKS_KEY = "userPicks"
 
 // Written by probe.mjs and by the model-lifeguard tool: which models actually
 // answered on the last test run.
@@ -524,6 +528,20 @@ export default Plugin.define({
     const userPicked = new Map<string, string>()
     const mine = new Map<string, { key: string; at: number }>()
     const noteOwnSwitch = (sessionID: string, model: Ref) => mine.set(sessionID, { key: keyOf(model), at: Date.now() })
+    const persistUserPicks = () => {
+      if (!storage) return
+      void Promise.resolve(storage.set(USER_PICKS_KEY, Object.fromEntries(userPicked))).catch((error) =>
+        log(`could not save user picks: ${String(error)}`),
+      )
+    }
+    try {
+      const stored = (await storage?.get(USER_PICKS_KEY)) as Record<string, string> | undefined
+      for (const [sessionID, key] of Object.entries(stored ?? {})) {
+        if (typeof key === "string" && key) userPicked.set(sessionID, key)
+      }
+    } catch (error) {
+      log(`could not read user picks: ${String(error)}`)
+    }
 
     const beginSwitch = (sessionID: string, state: State, failed?: Ref, options = {}) => {
       const next = choose(state, failed, options)
@@ -663,8 +681,12 @@ export default Plugin.define({
         if (event.type === "session.model.selected") {
           const key = keyOf(event.data.model as Ref)
           const own = mine.get(sessionID)
-          if (own && own.key === key && Date.now() - own.at < 5_000) mine.delete(sessionID)
-          else userPicked.set(sessionID, key)
+          if (own && own.key === key && Date.now() - own.at < 5_000) {
+            mine.delete(sessionID)
+          } else {
+            userPicked.set(sessionID, key)
+            persistUserPicks()
+          }
           continue
         }
 

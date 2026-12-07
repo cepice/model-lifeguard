@@ -97,7 +97,8 @@ Plugin respektuje dvě věci, které si uživatel zvolil sám:
 
 - `respectUserChoice` (výchozí **true**) — model vybraný ručně v pickeru se
   nepřepíná, ani když selže. Plugin chybu jen zaloguje a nechá rozhodnutí na
-  tobě.
+  tobě. Volba se ukládá do storage OpenCode, takže přežije restart nebo reload
+  pluginu.
 - `neverDowngradeToFree` (výchozí **true**) — z placeného modelu se nikdy
   nepřejde na free. Free model je jiná kvalitativní třída, takže tichý přesun
   by změnil odpověď, za kterou platíš. Když není jiný placený kandidát, plugin
