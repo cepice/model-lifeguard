@@ -149,7 +149,9 @@ raw provider errors.
 
 The optional `integrations/opencode-fallback` plugin switches models silently
 when a provider fails. It reads the health file and skips dead or cooling-down
-models. `resume` is off by default, so it never injects a "Continue the task"
+models. After the cooldown expires it returns the session to the model it was
+on before the fallback (`restorePreferred`, on by default), unless the user
+picked another model in the meantime. `resume` is off by default, so it never injects a "Continue the task"
 message into the chat; switching happens inside the retry hook. If explicitly
 enabled, duplicate failure events are ignored so the same prompt is not queued
 twice. A quota, credit, auth or gone-model error cools the whole provider, not

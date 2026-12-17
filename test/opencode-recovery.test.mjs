@@ -7,6 +7,7 @@ import { createServer } from "node:http"
 import { createAggregator } from "../server/aggregator.mjs"
 import { diagnoseOpencodeConfig, repairOpencodeConfig, configuredChain } from "../src/opencode-config.mjs"
 import { isTransportError, allowedFallbackTier } from "../src/fallback-guard.mjs"
+import { retryAfterMs, restoreDecision } from "../src/fallback-restore.mjs"
 
 const fixture = () => ({
   plugins: [{ package: "file:///C:/Users/example/Default%20Project/model-lifeguard/integrations/opencode-fallback", options: { chain: ["refuseless/a", "refuseless/b"] } }],
@@ -86,4 +87,26 @@ test("balanced free origin cannot silently become paid", () => {
   assert.equal(allowedFallbackTier({ tier: "balanced", free: true, freeOrigin: true }), true)
   assert.equal(allowedFallbackTier({ tier: "balanced", free: false, freeOrigin: true, allowPaidFallbackFromFree: true }), true)
   assert.equal(allowedFallbackTier({ tier: "paid", free: true }), false)
+})
+test("provider reset headers set the cooldown", () => {
+  const now = Date.parse("2026-12-17T12:00:00Z")
+  assert.equal(retryAfterMs({ retryAfterMs: 5000 }, now), 5000)
+  assert.equal(retryAfterMs({ response: { headers: { "retry-after": "120" } } }, now), 120000)
+  assert.equal(retryAfterMs({ headers: { "Retry-After": "Thu, 17 Dec 2026 12:01:00 GMT" } }, now), 60000)
+  assert.equal(retryAfterMs({ headers: { "x-ratelimit-reset": String(now / 1000 + 30) } }, now), 30000)
+  assert.equal(retryAfterMs({}, now), undefined)
+})
+test("preferred model returns only after cooldown and never over a user pick", () => {
+  const base = { preferred: "a/x", current: "b/y", switchedTo: "b/y", now: 1000 }
+  assert.equal(restoreDecision({ ...base, blockedUntil: 2000 }).action, "wait")
+  assert.equal(restoreDecision({ ...base, blockedUntil: 500 }).action, "restore")
+  assert.equal(restoreDecision({ ...base, busy: true }).action, "wait")
+  assert.equal(restoreDecision({ ...base, current: "c/z" }).action, "forget")
+  assert.equal(restoreDecision({ ...base, current: "a/x" }).action, "forget")
+  assert.equal(restoreDecision({ ...base, dead: true }).action, "wait")
+  assert.equal(restoreDecision({ ...base, unavailable: true }).action, "wait")
+  assert.equal(restoreDecision({ ...base, freeBlocked: true }).action, "wait")
+  assert.equal(restoreDecision({ ...base, listed: false }).action, "wait")
+  assert.equal(restoreDecision(base).action, "restore")
+  assert.equal(restoreDecision({}).action, "forget")
 })

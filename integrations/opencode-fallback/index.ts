@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { isTransportError, allowedFallbackTier } from "../../src/fallback-guard.mjs"
+import { retryAfterMs, restoreDecision } from "../../src/fallback-restore.mjs"
 
 // Automatic model fallback for OpenCode.
 //
@@ -23,6 +24,10 @@ const PROVIDER_COOLDOWN_KEY = "providerCooldowns"
 // reloads, so the pick is stored next to the cooldowns instead of living only
 // in this process's memory.
 const USER_PICKS_KEY = "userPicks"
+// The model a session was on before a fallback, so it can be restored when a
+// quota window resets. Persisted like user picks: a quota window can outlive
+// the process.
+const PREFERRED_KEY = "preferredModels"
 
 // Written by probe.mjs and by the model-lifeguard tool: which models actually
 // answered on the last test run.
@@ -147,9 +152,18 @@ type Options = {
    * overflows instead of failing the turn. Defaults to true.
    */
   growOnContextOverflow?: boolean
+  /**
+   * Return the session to the model it was on before a fallback once the
+   * cooldown expires. Defaults to true.
+   */
+  restorePreferred?: boolean
+  /** How often to check for expired cooldowns, in milliseconds. Defaults to 60s. */
+  restoreCheckMs?: number
 }
 
 type Cooldown = { until: number; reason: string }
+
+type Preferred = { model: Ref; switchedTo: Ref; at: number }
 
 function log(message: string) {
   console.log(`${TAG} ${message}`)
@@ -233,6 +247,8 @@ export default Plugin.define({
     const tier = (["free", "balanced", "cheap-paid", "paid"] as const).find((name) => name === requestedTier) ?? "balanced"
     if (tier !== requestedTier) log(`unknown tier "${requestedTier}", using balanced`)
     const growOnContextOverflow = options.growOnContextOverflow !== false
+    const restorePreferred = options.restorePreferred !== false
+    const restoreCheckMs = options.restoreCheckMs ?? 60_000
     // Set when a provider reports that the free daily cap is spent. Every free
     // model shares that cap, so the whole free tier is skipped until it resets.
     const freeBlockedUntil = new Map<string, number>()
@@ -340,6 +356,51 @@ export default Plugin.define({
       log(`could not read cooldowns: ${String(error)}`)
     }
 
+    // ---- return to the preferred model after a quota window ----
+    // The first model a session used before a fallback wins. A fallback that
+    // fails again only updates `switchedTo`, so the session comes back to the
+    // model the user actually chose, not to another fallback.
+    const preferred = new Map<string, Preferred>()
+    try {
+      const stored = (await storage?.get(PREFERRED_KEY)) as
+        | Record<string, { model?: string; switchedTo?: string; at?: number }>
+        | undefined
+      for (const [sessionID, entry] of Object.entries(stored ?? {})) {
+        const model = entry?.model ? parseRef(entry.model) : undefined
+        const switchedTo = entry?.switchedTo ? parseRef(entry.switchedTo) : undefined
+        const at = Number(entry?.at)
+        // A monthly quota window can be long, but not forever.
+        if (model && switchedTo && Number.isFinite(at) && Date.now() - at < 35 * 86_400_000) {
+          preferred.set(sessionID, { model, switchedTo, at })
+        }
+      }
+    } catch (error) {
+      log(`could not read preferred models: ${String(error)}`)
+    }
+    const persistPreferred = () => {
+      if (!storage) return
+      const out: Record<string, { model: string; switchedTo: string; at: number }> = {}
+      for (const [sessionID, entry] of preferred) {
+        out[sessionID] = { model: keyOf(entry.model), switchedTo: keyOf(entry.switchedTo), at: entry.at }
+      }
+      void Promise.resolve(storage.set(PREFERRED_KEY, out)).catch((error) =>
+        log(`could not save preferred models: ${String(error)}`),
+      )
+    }
+    const forgetPreferred = (sessionID: string) => {
+      if (preferred.delete(sessionID)) persistPreferred()
+    }
+    const rememberPreferred = (sessionID: string, model: Ref, switchedTo: Ref) => {
+      const entry = preferred.get(sessionID)
+      if (!entry) {
+        preferred.set(sessionID, { model, switchedTo, at: Date.now() })
+      } else {
+        entry.switchedTo = switchedTo
+        entry.at = Date.now()
+      }
+      persistPreferred()
+    }
+
     let saveTimer: ReturnType<typeof setTimeout> | undefined
     const persist = () => {
       if (!storage) return
@@ -379,8 +440,10 @@ export default Plugin.define({
      * failure is an account-level fact: every model on that provider fails the
      * same way, so cooling only the model makes the next attempt wait again.
      */
-    const cool = (model: Ref, kind: Kind, wholeProvider = false) => {
-      const until = Date.now() + (kind === "quota" ? quotaCooldownMs : rateCooldownMs)
+    const cool = (model: Ref, kind: Kind, wholeProvider = false, resetMs?: number) => {
+      // A provider that says when the window resets is more precise than the
+      // fixed default, so Retry-After wins when it is present.
+      const until = Date.now() + (resetMs ?? (kind === "quota" ? quotaCooldownMs : rateCooldownMs))
       cooldowns.set(keyOf(model), { until, reason: kind })
       if (wholeProvider) providerCooldowns.set(model.providerID, { until, reason: kind })
       persist()
@@ -410,6 +473,8 @@ export default Plugin.define({
       switching: boolean
     }
     const states = new Map<string, State>()
+    // A turn is running: never switch models under an active generation.
+    const busy = new Set<string>()
     const stateFor = (sessionID: string): State => {
       let state = states.get(sessionID)
       if (!state || Date.now() - state.startedAt > 10 * 60_000) {
@@ -579,6 +644,50 @@ export default Plugin.define({
       return next
     }
 
+    /**
+     * Switch a session back to the model it used before the fallback, once the
+     * provider and model cooldowns have both expired. Skips the switch when the
+     * user has chosen another model in the meantime, when the model is dead or
+     * unconfigured, or while a turn is running.
+     */
+    const restorePreferredModel = async (sessionID: string, entry: Preferred) => {
+      if (isLocked()) return
+      const session = await ctx.session.get({ sessionID })
+      const current = session?.model ? { providerID: session.model.providerID, id: session.model.id } : undefined
+      if (!current) return
+      const preferredKey = keyOf(entry.model)
+      const blockedUntil = Math.max(
+        expired(providerCooldowns.get(entry.model.providerID))?.until ?? 0,
+        expired(cooldowns.get(preferredKey))?.until ?? 0,
+      )
+      const decision = restoreDecision({
+        preferred: preferredKey,
+        current: keyOf(current),
+        switchedTo: keyOf(entry.switchedTo),
+        blockedUntil,
+        busy: busy.has(sessionID),
+        unavailable: unusable.has(entry.model.providerID),
+        dead: dead.has(preferredKey),
+        freeBlocked: isFreeModel(entry.model) && freeTierBlocked(entry.model.providerID),
+        listed: !available.size || available.has(preferredKey),
+      })
+      if (decision.action === "forget") {
+        log(`session ${sessionID}: not restoring ${preferredKey} (${decision.reason})`)
+        forgetPreferred(sessionID)
+        return
+      }
+      if (decision.action !== "restore") return
+      noteOwnSwitch(sessionID, entry.model)
+      try {
+        await ctx.session.switchModel({ sessionID, model: { providerID: entry.model.providerID, id: entry.model.id } as any })
+        stateFor(sessionID).current = entry.model
+        log(`session ${sessionID}: restored preferred ${preferredKey} after cooldown`)
+        forgetPreferred(sessionID)
+      } catch (error) {
+        log(`restore failed: ${String(error)}`)
+      }
+    }
+
     // Remember which model each request resolved, for the safety net.
     await ctx.session.hook("experimental.model.resolve", (event) => {
       if (event.kind !== "primary" && event.kind !== "compaction") return
@@ -626,7 +735,7 @@ export default Plugin.define({
       // Quota, credit, a dead key or a vanished model applies to the whole
       // account, so cool the provider too and jump straight to the next one.
       const wholeProvider = !freeLimit && (event.error?.status === 401 || event.error?.status === 402 || event.error?.status === 403 || (kind === "quota" && event.error?.status !== 404 && !/no such model|model[^.]{0,20}not found/i.test(messageOf(event.error))))
-      cool(event.model, kind, wholeProvider)
+      cool(event.model, kind, wholeProvider, retryAfterMs(event.error))
       // The user picked this model by hand. Honour the choice: report the
       // failure instead of quietly moving them to another model.
       const picked = userPicked.get(event.sessionID)
@@ -640,7 +749,10 @@ export default Plugin.define({
         return
       }
       const next = beginSwitch(event.sessionID, state, event.model)
-      if (next) event.decision = { retry: true, delay: wholeProvider ? quotaRetryDelayMs : retryDelayMs }
+      if (next) {
+        rememberPreferred(event.sessionID, event.model, next)
+        event.decision = { retry: true, delay: wholeProvider ? quotaRetryDelayMs : retryDelayMs }
+      }
     })
 
     const controller = new AbortController()
@@ -686,11 +798,19 @@ export default Plugin.define({
           } else {
             userPicked.set(sessionID, key)
             persistUserPicks()
+            // A new manual choice replaces the model we would restore to.
+            forgetPreferred(sessionID)
           }
           continue
         }
 
         if (event.type === "session.execution.started") {
+          // A quota window may have expired while the session was idle: come
+          // back to the preferred model before spending a request on the
+          // fallback.
+          const pending = preferred.get(sessionID)
+          if (restorePreferred && pending) await restorePreferredModel(sessionID, pending).catch((error) => log(`restore failed: ${String(error)}`))
+          busy.add(sessionID)
           // Skip a model already known to be unusable, so a new chat does not
           // spend its first request on a provider that cannot answer.
           try {
@@ -708,6 +828,7 @@ export default Plugin.define({
             if (respectUserChoice && userPicked.get(sessionID) === keyOf(current)) continue
             const next = await switchTo(sessionID, state, current)
             if (next) {
+              rememberPreferred(sessionID, current, next)
               const why = tierMismatch
                 ? "tier is free-only"
                 : freeBlocked
@@ -724,12 +845,14 @@ export default Plugin.define({
         }
 
         if (event.type === "session.execution.succeeded") {
+          busy.delete(sessionID)
           // The model that just worked is healthy again.
           if (state.current) warm(state.current)
           states.delete(sessionID)
           continue
         }
 
+        busy.delete(sessionID)
         if (!resume) continue
         const kind = classify(event.data.error)
         if (!kind) continue
@@ -751,7 +874,7 @@ export default Plugin.define({
           const freeLimit = isFreeDailyLimit(event.data?.error) && isFreeModel(state.current)
           if (freeLimit) freeBlockedUntil.set(state.current.providerID, Date.now() + quotaCooldownMs)
           const wholeProvider = !freeLimit && (event.data?.error?.status === 401 || event.data?.error?.status === 402 || event.data?.error?.status === 403 || (kind === "quota" && event.data?.error?.status !== 404 && !/no such model|model[^.]{0,20}not found/i.test(messageOf(event.data?.error))))
-          cool(state.current, kind, wholeProvider)
+          cool(state.current, kind, wholeProvider, retryAfterMs(event.data?.error))
         }
         if (state.resumes >= maxResumes) {
           log(`session ${sessionID}: resume limit reached, leaving it stopped`)
@@ -769,8 +892,10 @@ export default Plugin.define({
             log(`session ${sessionID}: staying on user-picked ${keyOf(state.current)}, not resuming elsewhere`)
             continue
           }
+          const from = state.current
           const next = await switchTo(sessionID, state, state.current)
           if (!next) continue
+          if (from) rememberPreferred(sessionID, from, next)
           await ctx.session.prompt({ sessionID, text: resumeText, delivery: "queue" })
           log(`session ${sessionID}: resumed on ${keyOf(next)}`)
         } catch (error) {
@@ -779,8 +904,20 @@ export default Plugin.define({
       }
     })().catch((error) => log(`event stream stopped: ${String(error)}`))
 
+    // Cooldowns expire while the session is idle, so a quiet periodic check
+    // looks for sessions that can return to their preferred model. It never
+    // switches during a running turn.
+    const restoreTimer: ReturnType<typeof setInterval> | undefined = restorePreferred
+      ? setInterval(() => {
+          for (const [sessionID, entry] of preferred) {
+            void restorePreferredModel(sessionID, entry).catch((error) => log(`restore failed: ${String(error)}`))
+          }
+        }, restoreCheckMs)
+      : undefined
+
     return () => {
       if (saveTimer) clearTimeout(saveTimer)
+      if (restoreTimer) clearInterval(restoreTimer)
       controller.abort()
     }
   },

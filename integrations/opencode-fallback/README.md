@@ -91,6 +91,21 @@ Nově:
 - úspěšná odpověď cooldown providera zruší,
 - při startu session se přeskočí model z blokovaného providera.
 
+## Návrat k původnímu modelu
+
+Když plugin přepne kvůli kvótě nebo rate limitu, pamatuje si model, na kterém
+session předtím běžela. Až cooldown vyprší, vrátí se k němu, jakmile session
+zase neběží (`restorePreferred`, výchozí `true`).
+
+- Reset se bere z `Retry-After`, `retryAfterMs` nebo `x-ratelimit-reset`,
+  když je provider pošle. Jinak platí výchozí cooldown.
+- Kontrola běží před každým novým tahem a jednou za `restoreCheckMs`
+  (výchozí 60 s).
+- Návrat se přeskočí, když je původní model mrtvý podle health souboru, nemá
+  credentials, je zablokovaný free tier nebo session právě běží.
+- Ruční volba modelu paměť maže. Plugin nikdy nepřepíše model, který si
+  uživatel vybral sám.
+
 ## Ručně zvolený model a placený tarif
 
 Plugin respektuje dvě věci, které si uživatel zvolil sám:
