@@ -1,6 +1,9 @@
 // Bounded in-memory per-client rate limiting for the small HTTP servers.
 
 export function createRateLimiter({ limit = 60, windowMs = 60_000, maxBuckets = 10_000 } = {}) {
+  if (!Number.isSafeInteger(maxBuckets) || maxBuckets < 1) {
+    throw new RangeError("maxBuckets must be a positive safe integer")
+  }
   const buckets = new Map()
   let lastSweep = 0
 
